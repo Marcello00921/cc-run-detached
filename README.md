@@ -60,6 +60,38 @@ and `$XDG_CACHE_HOME/run-detached` (`~/.cache/run-detached`) elsewhere.
 (`RUN_DETACHED_CONFIRM_S` changes it). On a starved machine a low-priority Python process can
 take more than 10 s just to start, and a shorter window reported a running command as failed.
 
+## Example
+
+A real run on Windows 11 (Python 3.13): a 20-second job that prints a line every 4 s, then a
+job that fails. Paths shortened to `<home>`.
+
+```text
+$ python run_detached.py --launch demo -- python -c "import time;[print('step',i,flush=True) or time.sleep(4) for i in range(5)]"
+  launched detached . 'demo' . watcher pid 16732 . log <home>\demo\log.txt
+  check: --status demo   wait: --wait demo --timeout SECONDS
+# returned in 0.54 s
+
+$ python run_detached.py --wait demo --timeout 3          # exit code 4: still running
+  demo: RUNNING rc=None . start 2026-11-25 09:34:55 . end -
+    | step 0
+
+$ python run_detached.py --wait demo --timeout 60         # exit code 0
+  demo: FINISHED rc=0 . start 2026-11-25 09:34:55 . end 2026-11-25 09:35:15
+    | step 0
+    | step 1
+    | step 2
+    | step 3
+    | step 4
+
+$ python run_detached.py --launch fail -- python -c "import sys;print('boom');sys.exit(7)"
+$ python run_detached.py --wait fail --timeout 30         # exit code 3
+  fail: FAILED rc=7 . start 2026-11-25 09:35:16 . end 2026-11-25 09:35:16
+    | boom
+```
+
+The agent's shell was free for the whole 20 s, and the command's own exit code (7) is kept
+next to the tool's exit code (3), so a failure is never reported as "done".
+
 ## Using it with Claude Code
 
 Allow the tool in `.claude/settings.json`, so the agent does not stop for a permission prompt
