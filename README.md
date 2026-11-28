@@ -139,6 +139,8 @@ killed, and the job must still finish with rc 0. It also has a negative control:
 with `RUN_DETACHED_NO_DETACH=1` the command runs as a plain child, and the same kill must take
 it down. That proves the survival test can fail.
 
+Written up in Portuguese for Brazilian developers: [Claude Code field guide (PT-BR)](https://guia.agrodocai.com.br/).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
