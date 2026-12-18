@@ -1,0 +1,40 @@
+name: rerun jobs that never got a runner
+
+# A macOS job that GitHub cancels for lack of a runner turns the commit red
+# without testing anything. Re-run it, at most twice per run; a job that ran
+# and failed is never re-run. The decision is in .github/scripts/runner_not_acquired.py.
+on:
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Default-branch copy only: this workflow never runs code from the tested commit.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Re-run when a job was cancelled without a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" > jobs.json
+          # A fork branch does not exist here: no tip, so no re-run.
+          tip=$(gh api "repos/$REPO/commits/$HEAD_BRANCH" --jq .sha 2>/dev/null || true)
+          decision=$(python3 .github/scripts/runner_not_acquired.py jobs.json "$HEAD_SHA" "$tip")
+          echo "run $RUN_ID: $decision"
+          if [ "$decision" = rerun ]; then
+            gh run rerun "$RUN_ID" --failed -R "$REPO"
+          fi

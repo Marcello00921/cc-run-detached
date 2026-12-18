@@ -1,5 +1,7 @@
 # cc-run-detached
 
+[![tests](https://github.com/Marcello00921/cc-run-detached/actions/workflows/tests.yml/badge.svg)](https://github.com/Marcello00921/cc-run-detached/actions/workflows/tests.yml)
+
 Run a long command **fully detached** from an AI coding agent's shell, with its state in a file,
 so the agent can check on it with short calls instead of a long blocking wait.
 
@@ -119,9 +121,10 @@ Anything that may take more than a few minutes (builds, renders, full test suite
 
 ## Platform notes
 
-- Tested on Windows 11 (Python 3.13). The POSIX path (`start_new_session`, `os.kill(pid, 0)`)
-  is standard library and covered by the same tests, but it has not been run on macOS or Linux
-  yet. Reports are welcome.
+- Tested on Windows 11 (Python 3.13) and Ubuntu (Python 3.14, all 11 tests). CI runs the suite
+  on Linux and Windows (Python 3.10 and 3.13) and on macOS (Python 3.13). On POSIX the survival
+  test really depends on `start_new_session`: with it turned off, the job dies with the tree
+  and the test fails.
 - On Windows, the liveness check uses `tasklist` and requires the watcher to be a `python`
   process, because PIDs get reused. Under heavy load a failing `tasklist` counts as "alive",
   so a dead watcher can take up to about 30 s longer to be reported.
