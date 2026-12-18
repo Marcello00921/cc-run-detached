@@ -125,6 +125,10 @@ Anything that may take more than a few minutes (builds, renders, full test suite
 - On Windows, the liveness check uses `tasklist` and requires the watcher to be a `python`
   process, because PIDs get reused. Under heavy load a failing `tasklist` counts as "alive",
   so a dead watcher can take up to about 30 s longer to be reported.
+- A leading `env [-u NAME] NAME=value ...` is applied by the watcher itself (0.1.2), so
+  `--launch job -- env FOO=1 make` also works when no `env` executable is on PATH (PowerShell,
+  cmd, Task Scheduler). Without it the command failed with `WinError 2` before it started.
+  Options other than `-u` (such as `-i`) are passed to the real `env` unchanged.
 - If a job object forbids breakaway, the watcher still starts. It survives a tree kill, but not
   the closing of that job.
 

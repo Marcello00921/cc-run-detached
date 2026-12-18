@@ -61,6 +61,31 @@ class RunDetachedTest(unittest.TestCase):
         st = rd.status("ok")
         self.assertEqual((st["state"], st["rc"]), ("finished", 0))
 
+    def test_env_prefix_runs_without_env_on_path(self):
+        """`env [-u NAME] NAME=value cmd` must run even when no `env` executable is on PATH (Windows outside
+        Git Bash: PowerShell, cmd, Task Scheduler). Before 0.1.2 the watcher failed with WinError 2."""
+        code = "import os, sys; sys.exit(0 if os.environ.get('FOO') == 'a=b' and 'DROPME' not in os.environ else 5)"
+        old_path, old_drop = os.environ.get("PATH", ""), os.environ.get("DROPME")
+        os.environ["PATH"] = os.path.dirname(PY)  # no Git Bash usr/bin, no coreutils
+        os.environ["DROPME"] = "1"
+        try:
+            rd.launch("envpfx", ["env", "-u", "DROPME", "FOO=a=b", PY, "-c", code], quiet=True)
+            self.assertEqual(rd.wait("envpfx", 30, quiet=True), rd.RC_FINISHED, rd.status("envpfx"))
+        finally:
+            os.environ["PATH"] = old_path
+            if old_drop is None:
+                os.environ.pop("DROPME", None)
+            else:
+                os.environ["DROPME"] = old_drop
+
+    def test_env_prefix_translation(self):
+        self.assertEqual(rd.strip_env_prefix(["env", "-u", "X", "K=a=b", "python", "Z=1"], {"X": "1", "P": "2"}),
+                         (["python", "Z=1"], {"P": "2", "K": "a=b"}))
+        self.assertEqual(rd.strip_env_prefix(["python", "K=1"], {}), (["python", "K=1"], {}))
+        # options this translator does not know (-i, --) are left to the real env, unchanged
+        self.assertEqual(rd.strip_env_prefix(["env", "-i", "python"], {"P": "2"}), (["env", "-i", "python"], {"P": "2"}))
+        self.assertEqual(rd.strip_env_prefix(["env", "K=1"], {}), (["env", "K=1"], {}))
+
     def test_failed_rc3_and_log(self):
         rd.launch("rc3", [PY, "-c", "import sys; print('exiting with 3'); sys.exit(3)"], quiet=True)
         self.assertEqual(rd.wait("rc3", 30, quiet=True), rd.RC_FAILED)

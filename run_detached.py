@@ -36,7 +36,7 @@ import subprocess
 import sys
 import time
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 if sys.stdout is not None:  # the detached watcher has no stdout
     try:
@@ -166,6 +166,32 @@ def _write(p: pathlib.Path, d: dict) -> None:
             time.sleep(0.1)
 
 
+def strip_env_prefix(cmd: list, env: dict) -> tuple:
+    """Apply a leading `env [-u NAME] [NAME=value] ...` here and return (cmd, env) without it.
+
+    An agent's shell on Windows is often Git Bash, where `env FOO=1 make` works because env.exe
+    is on its PATH. Launched from PowerShell, cmd or Task Scheduler, the watcher has another PATH
+    and the same command fails with WinError 2 before it starts. Anything this does not understand
+    (`-i`, `--`, no command after the assignments) is left to the real env, unchanged."""
+    if not cmd or pathlib.PurePath(str(cmd[0])).name.lower() not in ("env", "env.exe"):
+        return cmd, env
+    new, i = dict(env), 1
+    while i < len(cmd):
+        c = str(cmd[i])
+        if c == "-u" and i + 1 < len(cmd):
+            new.pop(str(cmd[i + 1]), None)
+            i += 2
+        elif re.match(r"[A-Za-z_]\w*=", c):
+            k, v = c.split("=", 1)
+            new[k] = v
+            i += 1
+        else:
+            break
+    if i < len(cmd) and not str(cmd[i]).startswith("-"):
+        return list(cmd[i:]), new
+    return cmd, env
+
+
 def _run(name: str) -> int:
     """The watcher: runs the command and records its rc."""
     folder = _folder(name)
@@ -182,6 +208,7 @@ def _run(name: str) -> int:
         log.write(f"=== {_now()} . {cmd}\n".encode("utf-8"))
         log.flush()
         try:
+            cmd, env = strip_env_prefix(cmd, env)
             p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                  cwd=st.get("cwd") or None, env=env, creationflags=no_window)
         except OSError as e:
