@@ -31,8 +31,16 @@ cache can expire, and the next request pays for a full cache rewrite.
 
 ## Install
 
-Python 3.8+ and the standard library only. Copy `run_detached.py` anywhere, for example into
-your project's `tools/` folder.
+Python 3.8+ and the standard library only. From your project's root, no clone needed:
+
+```sh
+curl -fsSL --create-dirs -o tools/run_detached.py https://raw.githubusercontent.com/Marcello00921/cc-run-detached/main/run_detached.py
+python tools/run_detached.py --version
+```
+
+On Windows PowerShell type `curl.exe` instead of `curl`, and use `python3` instead of `python` if
+that is the name of the interpreter on your system. Any other folder works too: the script has no
+dependencies besides itself.
 
 ## Usage
 
