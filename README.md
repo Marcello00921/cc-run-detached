@@ -7,10 +7,14 @@ so the agent can check on it with short calls instead of a long blocking wait.
 
 ## The problem
 
-Claude Code runs background shell commands (`run_in_background`) under a time limit: 30 minutes
-by default, 2 hours at most. A command started by a foreground subagent also stops when that
-subagent finishes. Renders, long test series and builds outlive those limits and are cut off
-mid-way, **with no exit code**. A plain `nohup` / `start` is not enough on Windows, where a tree
+In unattended runs (`claude -p`, the Agent SDK, CI, cloud sessions), Claude Code stops background
+shell commands (`run_in_background`) at a time limit: 30 minutes by default (10 in a `-p` run with a
+text prompt), 2 hours at most, with the notice `Background command "..." was stopped after reaching
+its background time limit`. Interactive local sessions have no such limit since v2.1.288. In any
+session, a command started by a foreground subagent stops when that subagent finishes. Renders, long
+test series and builds outlive those limits and are cut off mid-way, **with no exit code**. Guide to
+the limits and the two variables that raise them:
+[Claude Code background command time limit](https://marcello00921.github.io/claude-code-background-command-time-limit/). A plain `nohup` / `start` is not enough on Windows, where a tree
 kill (`taskkill /T`, which is what tools like `tree-kill` do) still reaches a direct child.
 
 Long blocking waits have a second cost. While the agent sits in one long tool call, its prompt
