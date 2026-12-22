@@ -20,9 +20,11 @@ How it works:
     python run_detached.py --status build
     python run_detached.py --wait build --timeout 270
     python run_detached.py --list
+    python run_detached.py --stop build
 
 Exit codes of --status / --wait: 0 finished (command rc 0) . 3 failed . 4 still running
-(the timeout passed) . 2 unknown name / usage error.
+(the timeout passed), or the watcher is gone but the command is still alive (state "orphaned") .
+2 unknown name / usage error.
 
 State lives in $RUN_DETACHED_HOME, or by default in %LOCALAPPDATA%\\run-detached (Windows)
 or $XDG_CACHE_HOME/run-detached (~/.cache/run-detached) elsewhere.
@@ -32,11 +34,12 @@ import json
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 import time
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 if sys.stdout is not None:  # the detached watcher has no stdout
     try:
@@ -120,7 +123,7 @@ def alive(pid) -> bool:
     for attempt in range(3):
         try:
             r = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
-                               capture_output=True, text=True, timeout=15)
+                               capture_output=True, text=True, errors="replace", timeout=15)
         except Exception:
             return True
         out = (r.stdout or "").lower()
@@ -131,6 +134,101 @@ def alive(pid) -> bool:
         if attempt < 2:
             time.sleep(1.0)
     return False
+
+
+def born(pid):
+    """A token for THIS process (its creation time), or None if the pid is not running. A bare pid
+    is not enough to kill or to report on: the OS hands it to another process later."""
+    if not pid:
+        return None
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.OpenProcess.restype = wintypes.HANDLE
+            h = k.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return None
+            try:
+                code = wintypes.DWORD()
+                t = [wintypes.FILETIME() for _ in range(4)]
+                if not k.GetExitCodeProcess(wintypes.HANDLE(h), ctypes.byref(code)) or code.value != 259:
+                    return None  # 259 = STILL_ACTIVE
+                if not k.GetProcessTimes(wintypes.HANDLE(h), *[ctypes.byref(x) for x in t]):
+                    return None
+                return str((t[0].dwHighDateTime << 32) | t[0].dwLowDateTime)
+            finally:
+                k.CloseHandle(wintypes.HANDLE(h))
+        r = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(int(pid))], capture_output=True,
+                           text=True, errors="replace", timeout=15, env=dict(os.environ, LC_ALL="C", TZ="UTC"))
+        parts = r.stdout.split(None, 1)
+        if len(parts) != 2 or parts[0].startswith("Z"):  # Z = exited, not reaped yet
+            return None
+        return parts[1].strip()
+    except Exception:
+        return None
+
+
+def same_process(pid, token) -> bool:
+    return bool(token) and born(pid) == token
+
+
+def kill_tree(pid) -> None:
+    """Kill the command and what it started."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(int(pid))], capture_output=True, timeout=60)
+        return
+    try:
+        if os.getpgid(pid) == pid:  # the command leads its own group (0.2.0+)
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def stop(name: str) -> int:
+    """Stop a job, also one whose watcher already died. Only processes whose creation time matches
+    the recorded one are killed. rc 0 = nothing left running, 3 = something is, 2 = unknown name."""
+    folder = _folder(name)
+    st = _read(folder / "status.json")
+    if not st:
+        print("  unknown name")
+        return RC_USAGE
+    if st.get("state") == "launching":
+        print(f"  '{name}' is still starting; try --stop again in a moment")
+        return RC_FAILED
+    watcher, child = st.get("pid"), st.get("child_pid")
+    was_watching = same_process(watcher, st.get("born"))
+    was_running = same_process(child, st.get("child_born"))
+    if not was_watching and not was_running:
+        if st.get("state") == "running" and not st.get("born") and alive(watcher):
+            print(f"  '{name}' seems to be running (watcher pid {watcher}) but has no recorded creation time; "
+                  f"not killing it")
+            return RC_FAILED
+        print(f"  '{name}' is not running; nothing to stop")
+        return RC_FINISHED
+    if was_watching:  # first, so that it does not record the kill as the command's own exit code
+        try:
+            os.kill(int(watcher), signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+        except OSError:
+            pass
+    if same_process(child, st.get("child_born")):
+        kill_tree(int(child))
+    end = time.time() + 10
+    while time.time() < end and (same_process(child, st.get("child_born"))
+                                 or same_process(watcher, st.get("born"))):
+        time.sleep(0.2)
+    if same_process(child, st.get("child_born")) or same_process(watcher, st.get("born")):
+        print(f"  could not stop '{name}' (watcher pid {watcher}, command pid {child})")
+        return RC_FAILED
+    st = _read(folder / "status.json") or st
+    if st.get("state") != "finished":
+        st.update(state="failed", rc=None, ended=_now(), reason="stopped with --stop")
+        _write(folder / "status.json", st)
+    print(f"  stopped '{name}'")
+    return RC_FINISHED
 
 
 def _now() -> str:
@@ -203,20 +301,21 @@ def _run(name: str) -> int:
     if delay:
         time.sleep(float(delay))
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-    st.update(state="running", pid=os.getpid(), started=_now())
+    st.update(state="running", pid=os.getpid(), born=born(os.getpid()), started=_now())
     with open(folder / "log.txt", "ab") as log:
         log.write(f"=== {_now()} . {cmd}\n".encode("utf-8"))
         log.flush()
         try:
             cmd, env = strip_env_prefix(cmd, env)
             p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                 cwd=st.get("cwd") or None, env=env, creationflags=no_window)
+                                 cwd=st.get("cwd") or None, env=env, creationflags=no_window,
+                                 start_new_session=os.name != "nt" and not _no_detach())  # own group, for --stop
         except OSError as e:
             log.write(f"could not start: {e}\n".encode("utf-8"))
             st.update(state="failed", rc=None, ended=_now(), reason=f"could not start: {e}")
             _write(folder / "status.json", st)
             return RC_FAILED
-        st["child_pid"] = p.pid
+        st.update(child_pid=p.pid, child_born=born(p.pid))
         _write(folder / "status.json", st)
         rc = p.wait()
     st.update(state="finished" if rc == 0 else "failed", rc=rc, ended=_now())
@@ -229,6 +328,10 @@ def launch(name: str, cmd: list, cwd=None, quiet: bool = False) -> int:
     old = _read(folder / "status.json")
     if old.get("state") in ("launching", "running") and alive(old.get("pid")):
         print(f"  '{name}' is already running (pid {old.get('pid')}); nothing launched")
+        return RC_USAGE
+    if old.get("state") != "finished" and same_process(old.get("child_pid"), old.get("child_born")):
+        print(f"  the command of '{name}' is still running (pid {old.get('child_pid')}); nothing "
+              f"launched. Stop it with --stop {name}")
         return RC_USAGE
     folder.mkdir(parents=True, exist_ok=True)
     _write(folder / "status.json", {"name": name, "state": "launching", "cmd": list(cmd), "rc": None,
@@ -271,12 +374,17 @@ def status(name: str) -> dict:
     st = _read(folder / "status.json")
     if not st:
         return {}
-    if st.get("state") == "running" and not alive(st.get("pid")):
+    if st.get("state") in ("running", "orphaned") and not alive(st.get("pid")):
         # Re-read: between the first read and the check the watcher may have written 'finished'.
         st = _read(folder / "status.json") or st
-        if st.get("state") == "running":
-            st.update(state="failed", ended=_now(),
-                      reason="the watcher vanished without recording an rc (killed or machine rebooted)")
+        if st.get("state") in ("running", "orphaned"):
+            if same_process(st.get("child_pid"), st.get("child_born")):
+                st.update(state="orphaned",
+                          reason=f"the watcher is gone but the command (pid {st['child_pid']}) is still "
+                                 f"running; no rc will be recorded. Stop it with --stop {name}")
+            else:
+                st.update(state="failed", ended=_now(),
+                          reason="the watcher vanished without recording an rc (killed or machine rebooted)")
             _write(folder / "status.json", st)
     return st
 
@@ -317,6 +425,8 @@ def wait(name: str, timeout: float, quiet: bool = False) -> int:
             last_check = time.time()
         else:
             st = _read(folder / "status.json")
+            if st.get("state") == "orphaned" and end - now >= 50.0:
+                st = status(name)
         if not st or st.get("state") in ("finished", "failed") or time.time() >= end:
             if not quiet:
                 show(st)
@@ -338,6 +448,7 @@ def main(argv=None) -> int:
     ap.add_argument("--wait", metavar="NAME", help="wait until NAME ends or --timeout passes")
     ap.add_argument("--timeout", type=float, default=270.0, help="seconds for --wait (default 270)")
     ap.add_argument("--list", action="store_true", help="list known jobs")
+    ap.add_argument("--stop", metavar="NAME", help="kill the job and everything its command started")
     ap.add_argument("--version", action="version", version=__version__)
     ap.add_argument("--_start", metavar="NAME", help=argparse.SUPPRESS)
     ap.add_argument("--_run", metavar="NAME", help=argparse.SUPPRESS)
@@ -351,6 +462,8 @@ def main(argv=None) -> int:
             print("  missing the command after --")
             return RC_USAGE
         return launch(a.launch, cmd, a.cwd)
+    if a.stop:
+        return stop(a.stop)
     if a.status:
         st = status(a.status)
         show(st)

@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -170,6 +171,66 @@ class RunDetachedTest(unittest.TestCase):
             os.environ.pop(rd._NO_DETACH_ENV, None)
         st = rd.status("control")
         self.assertEqual(st.get("state"), "failed")
+
+    def _start_long(self, name: str) -> dict:
+        self.assertEqual(rd.launch(name, [PY, "-c", "import time; time.sleep(60)"], quiet=True), rd.RC_FINISHED)
+        for _ in range(150):
+            st = rd.status(name)
+            if st.get("child_pid"):
+                self.addCleanup(rd.stop, name)
+                return st
+            time.sleep(0.1)
+        self.fail("the command did not start within 15 s")
+
+    def _kill_watcher_only(self, st: dict) -> None:
+        os.kill(st["pid"], signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+        for _ in range(100):
+            if rd.born(st["pid"]) != st["born"]:
+                return
+            time.sleep(0.1)
+        self.fail("the watcher did not die")
+
+    def test_orphaned_command_is_reported_and_not_duplicated(self):
+        st = self._start_long("orphan")
+        self._kill_watcher_only(st)
+        now = rd.status("orphan")
+        self.assertEqual((now["state"], rd.rc_of(now)), ("orphaned", rd.RC_RUNNING))
+        self.assertEqual(rd.launch("orphan", [PY, "-c", "pass"], quiet=True), rd.RC_USAGE)
+        self.assertEqual(rd.stop("orphan"), rd.RC_FINISHED)
+        self.assertIsNone(rd.born(st["child_pid"]))
+        self.assertEqual(rd.status("orphan")["state"], "failed")
+
+    def test_stop_running_job(self):
+        st = self._start_long("stopme")
+        self.assertEqual(rd.stop("stopme"), rd.RC_FINISHED)
+        self.assertIsNone(rd.born(st["child_pid"]))
+        self.assertIsNone(rd.born(st["pid"]))
+        after = rd.status("stopme")
+        self.assertEqual((after["state"], after["reason"]), ("failed", "stopped with --stop"))
+
+    def test_stop_never_kills_a_reused_pid(self):
+        """The recorded pid now belongs to another process (here: this test)."""
+        folder = pathlib.Path(self.home) / "reused"
+        folder.mkdir()
+        (folder / "status.json").write_text(json.dumps(
+            {"name": "reused", "state": "running", "pid": os.getpid(), "born": "0",
+             "child_pid": os.getpid(), "child_born": "0"}), encoding="utf-8")
+        self.assertEqual(rd.stop("reused"), rd.RC_FINISHED)
+
+    def test_stop_does_not_claim_a_job_without_identity_is_stopped(self):
+        """A job started by 0.1.x (no creation time) whose watcher is alive."""
+        folder = pathlib.Path(self.home) / "old"
+        folder.mkdir()
+        (folder / "status.json").write_text(json.dumps(
+            {"name": "old", "state": "running", "pid": os.getpid()}), encoding="utf-8")
+        self.assertEqual(rd.stop("old"), rd.RC_FAILED)
+
+    def test_status_in_utf8_mode_has_no_traceback(self):
+        """A localized Windows `tasklist` answers in the OEM code page."""
+        st = self._start_long("utf8")
+        self._kill_watcher_only(st)
+        r = subprocess.run([PY, "-X", "utf8", SCRIPT, "--status", "utf8"], capture_output=True, timeout=200)
+        self.assertNotIn(b"Traceback", r.stderr)
 
 
 if __name__ == "__main__":

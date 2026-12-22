@@ -53,6 +53,7 @@ python run_detached.py --launch build -- npm run build      # returns at once
 python run_detached.py --status build                       # state, rc, last 5 log lines
 python run_detached.py --wait build --timeout 270           # blocks at most 270 s
 python run_detached.py --list
+python run_detached.py --stop build                         # kill the job and what it started
 python run_detached.py --launch e2e --cwd ./app -- pytest -x
 ```
 
@@ -60,7 +61,7 @@ python run_detached.py --launch e2e --cwd ./app -- pytest -x
 |---|---|
 | 0 | finished, command exit code 0 |
 | 3 | failed (command exit code != 0, or the watcher vanished) |
-| 4 | still running (the `--timeout` passed) |
+| 4 | still running (the `--timeout` passed), or `orphaned`: watcher gone, command alive |
 | 2 | unknown name or usage error |
 
 The `--timeout` is hard. The loop reads only `status.json` and checks the watcher process at most
@@ -73,6 +74,18 @@ and `$XDG_CACHE_HOME/run-detached` (`~/.cache/run-detached`) elsewhere.
 `--launch` waits up to 120 s for the watcher to record its pid before it reports a failure
 (`RUN_DETACHED_CONFIRM_S` changes it). On a starved machine a low-priority Python process can
 take more than 10 s just to start, and a shorter window reported a running command as failed.
+
+## When the watcher dies and the command does not
+
+Killing one process does not always take the others with it. If only the watcher is killed, the
+command keeps running: `--status` reports `ORPHANED` with the command's pid (exit code 4, not a
+failure), `--launch` with the same name refuses to start a second copy, and `--stop` kills it.
+
+`--stop` and the orphan check compare the process creation time, not only the pid, so a pid the OS
+has reused is never killed. `--stop` exits with 0 when nothing is left running, 3 if something
+could not be killed, 2 for an unknown name. It does not reach a grandchild whose parent already
+exited (Windows), or a process that started its own session (macOS / Linux). Jobs started by 0.1.x
+have no recorded creation time, so `--stop` leaves them alone.
 
 ## Example
 
@@ -133,7 +146,7 @@ Anything that may take more than a few minutes (builds, renders, full test suite
 
 ## Platform notes
 
-- Tested on Windows 11 (Python 3.13) and Ubuntu (Python 3.14, all 11 tests). CI runs the suite
+- Tested on Windows 11 (Python 3.13) and Ubuntu (Python 3.14, all 16 tests). CI runs the suite
   on Linux and Windows (Python 3.10 and 3.13) and on macOS (Python 3.13). On POSIX the survival
   test really depends on `start_new_session`: with it turned off, the job dies with the tree
   and the test fails.
