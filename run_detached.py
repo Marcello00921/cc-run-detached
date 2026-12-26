@@ -16,11 +16,14 @@ How it works:
     writes status.json: launching -> running -> finished (rc 0) | failed (rc != 0, or the
     watcher vanished without writing an rc).
 
-    python run_detached.py --launch build -- make all
+    python run_detached.py --launch build --max-hours 6 --max-log-mb 200 -- make all
     python run_detached.py --status build
     python run_detached.py --wait build --timeout 270
     python run_detached.py --list
     python run_detached.py --stop build
+
+--max-hours and --max-log-mb are optional. The watcher kills the command when it runs longer or
+writes more than that, and records why: a job stuck in a crash loop never exits on its own.
 
 Exit codes of --status / --wait: 0 finished (command rc 0) . 3 failed . 4 still running
 (the timeout passed), or the watcher is gone but the command is still alive (state "orphaned") .
@@ -31,15 +34,17 @@ or $XDG_CACHE_HOME/run-detached (~/.cache/run-detached) elsewhere.
 """
 import argparse
 import json
+import math
 import os
 import pathlib
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 if sys.stdout is not None:  # the detached watcher has no stdout
     try:
@@ -59,6 +64,9 @@ _NO_DETACH_ENV = "RUN_DETACHED_NO_DETACH"
 # start Python) the watcher recorded its pid at 19 s, --launch reported "failed" (rc 3) and the
 # command then ran to completion with rc 0. Override with RUN_DETACHED_CONFIRM_S.
 CONFIRM_S = float(os.environ.get("RUN_DETACHED_CONFIRM_S") or 120)
+
+# How often the watcher compares a job with its limits.
+LIMIT_CHECK_S = 0.5
 
 # Tests only: delay the watcher before it records its pid, to simulate a slow start.
 _WATCHER_DELAY_ENV = "RUN_DETACHED_WATCHER_DELAY_S"
@@ -290,6 +298,76 @@ def strip_env_prefix(cmd: list, env: dict) -> tuple:
     return cmd, env
 
 
+def resolve_on_path(cmd: list, env: dict) -> list:
+    """Windows: find a bare command name on PATH, as the caller's shell does. CreateProcess alone does
+    not find `npm` (it is npm.cmd), and takes System32's bash (WSL) before the Git Bash on PATH."""
+    if os.name != "nt" or not cmd or pathlib.PurePath(cmd[0]).name != cmd[0]:
+        return cmd
+    found = shutil.which(cmd[0], path=env.get("PATH"))
+    if found and found.lower().endswith((".exe", ".com", ".cmd", ".bat")):
+        return [found] + list(cmd[1:])
+    return cmd
+
+
+def _job_for(p):
+    """Windows: put the command in a job object, so that a limit ends everything it started. A tree
+    kill misses a child born while it walks the tree, and any child whose parent already exited: a
+    crash loop has both. Returns a handle, or None (then the limit falls back to the tree kill)."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.restype = wintypes.HANDLE
+        job = k.CreateJobObjectW(None, None)
+        if job and k.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(int(p._handle))):
+            return job
+    except Exception:
+        pass
+    return None
+
+
+def _kill_job(job) -> bool:
+    if not job:
+        return False
+    import ctypes
+    from ctypes import wintypes
+    return bool(ctypes.WinDLL("kernel32").TerminateJobObject(wintypes.HANDLE(job), 1))
+
+
+def _wait_within_limits(p, log, st: dict, job=None):
+    """Wait for the command. Returns (rc, None), or (None, reason) after killing it for going over
+    --max-hours or --max-log-mb. The log size counts only what this run wrote: the same name reuses
+    the file."""
+    max_hours, max_mb = st.get("max_hours"), st.get("max_log_mb")
+    if not max_hours and not max_mb:
+        return p.wait(), None
+    t0, size0 = time.monotonic(), os.fstat(log.fileno()).st_size
+    while True:
+        try:
+            return p.wait(timeout=LIMIT_CHECK_S), None
+        except subprocess.TimeoutExpired:
+            pass
+        written = (os.fstat(log.fileno()).st_size - size0) / 1e6
+        if max_hours and time.monotonic() - t0 > max_hours * 3600:
+            reason = f"stopped: still running after --max-hours {max_hours:g}"
+        elif max_mb and written > max_mb:
+            size = f"{written:.1f}" if written >= 1 else f"{written:.2g}"
+            reason = f"stopped: wrote {size} MB, over --max-log-mb {max_mb:g}"
+        else:
+            continue
+        if p.poll() is not None:  # it ended by itself between the two checks
+            return p.returncode, None
+        if not _kill_job(job):
+            kill_tree(p.pid)
+        try:
+            p.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            reason += f"; could not kill pid {p.pid}, it may still be running"
+        return None, reason
+
+
 def _run(name: str) -> int:
     """The watcher: runs the command and records its rc."""
     folder = _folder(name)
@@ -307,6 +385,7 @@ def _run(name: str) -> int:
         log.flush()
         try:
             cmd, env = strip_env_prefix(cmd, env)
+            cmd = resolve_on_path(cmd, env)
             p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                  cwd=st.get("cwd") or None, env=env, creationflags=no_window,
                                  start_new_session=os.name != "nt" and not _no_detach())  # own group, for --stop
@@ -315,15 +394,20 @@ def _run(name: str) -> int:
             st.update(state="failed", rc=None, ended=_now(), reason=f"could not start: {e}")
             _write(folder / "status.json", st)
             return RC_FAILED
+        job = _job_for(p) if st.get("max_hours") or st.get("max_log_mb") else None
         st.update(child_pid=p.pid, child_born=born(p.pid))
         _write(folder / "status.json", st)
-        rc = p.wait()
+        rc, reason = _wait_within_limits(p, log, st, job)
+        if reason:
+            log.write(f"\n=== {_now()} . {reason}\n".encode("utf-8"))
     st.update(state="finished" if rc == 0 else "failed", rc=rc, ended=_now())
+    if reason:
+        st["reason"] = reason
     _write(folder / "status.json", st)
     return RC_FINISHED if rc == 0 else RC_FAILED
 
 
-def launch(name: str, cmd: list, cwd=None, quiet: bool = False) -> int:
+def launch(name: str, cmd: list, cwd=None, quiet: bool = False, max_hours=None, max_log_mb=None) -> int:
     folder = _folder(name)
     old = _read(folder / "status.json")
     if old.get("state") in ("launching", "running") and alive(old.get("pid")):
@@ -336,7 +420,8 @@ def launch(name: str, cmd: list, cwd=None, quiet: bool = False) -> int:
     folder.mkdir(parents=True, exist_ok=True)
     _write(folder / "status.json", {"name": name, "state": "launching", "cmd": list(cmd), "rc": None,
                                     "cwd": str(pathlib.Path(cwd or os.getcwd()).resolve()),
-                                    "launched": _now(), "log": str(folder / "log.txt")})
+                                    "launched": _now(), "log": str(folder / "log.txt"),
+                                    "max_hours": max_hours, "max_log_mb": max_log_mb})
     me = [sys.executable, str(pathlib.Path(__file__).resolve())]
     if _no_detach():  # negative control: plain child, blocks the launcher
         return _run(name)
@@ -395,6 +480,24 @@ def rc_of(st: dict) -> int:
     return {"finished": RC_FINISHED, "failed": RC_FAILED}.get(st.get("state"), RC_RUNNING)
 
 
+def _positive(text: str) -> float:
+    try:
+        n = float(text)
+    except ValueError:
+        n = 0.0
+    if not (math.isfinite(n) and n > 0):
+        raise argparse.ArgumentTypeError(f"must be a number above 0, not {text!r}")
+    return n
+
+
+def _log_size(st: dict) -> str:
+    try:
+        n = os.path.getsize(st["log"])
+    except (KeyError, OSError):
+        return "-"
+    return f"{n / 1e6:.1f}MB" if n >= 1e6 else f"{n / 1e3:.1f}kB"
+
+
 def show(st: dict, tail: int = 5) -> None:
     if not st:
         print("  unknown name")
@@ -442,17 +545,25 @@ def main(argv=None) -> int:
         argv, cmd = argv[:i], argv[i + 1:]
     ap = argparse.ArgumentParser(prog="run_detached",
                                  description="Run a long command detached, with status in a file.")
-    ap.add_argument("--launch", metavar="NAME", help="launch the command given after --")
+    # One action per call. A permission rule such as `... --status *` must not also let
+    # `--status x --launch y -- anything` through.
+    act = ap.add_mutually_exclusive_group()
+    act.add_argument("--launch", metavar="NAME", help="launch the command given after --")
+    act.add_argument("--status", metavar="NAME", help="show state, rc and the log tail")
+    act.add_argument("--wait", metavar="NAME", help="wait until NAME ends or --timeout passes")
+    act.add_argument("--list", action="store_true", help="list known jobs")
+    act.add_argument("--stop", metavar="NAME", help="kill the job and everything its command started")
+    act.add_argument("--_start", metavar="NAME", help=argparse.SUPPRESS)
+    act.add_argument("--_run", metavar="NAME", help=argparse.SUPPRESS)
     ap.add_argument("--cwd", help="working directory for the command (default: current)")
-    ap.add_argument("--status", metavar="NAME", help="show state, rc and the log tail")
-    ap.add_argument("--wait", metavar="NAME", help="wait until NAME ends or --timeout passes")
+    ap.add_argument("--max-hours", type=_positive, metavar="H", help="with --launch: kill the command after H hours")
+    ap.add_argument("--max-log-mb", type=_positive, metavar="MB",
+                    help="with --launch: kill the command once it has written MB megabytes to the log")
     ap.add_argument("--timeout", type=float, default=270.0, help="seconds for --wait (default 270)")
-    ap.add_argument("--list", action="store_true", help="list known jobs")
-    ap.add_argument("--stop", metavar="NAME", help="kill the job and everything its command started")
     ap.add_argument("--version", action="version", version=__version__)
-    ap.add_argument("--_start", metavar="NAME", help=argparse.SUPPRESS)
-    ap.add_argument("--_run", metavar="NAME", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    if not a.launch and (cmd or a.max_hours or a.max_log_mb):
+        ap.error("--max-hours, --max-log-mb and a command after -- only go with --launch")
     if a._start:
         return _start(a._start)
     if a._run:
@@ -461,7 +572,7 @@ def main(argv=None) -> int:
         if not cmd:
             print("  missing the command after --")
             return RC_USAGE
-        return launch(a.launch, cmd, a.cwd)
+        return launch(a.launch, cmd, a.cwd, max_hours=a.max_hours, max_log_mb=a.max_log_mb)
     if a.stop:
         return stop(a.stop)
     if a.status:
@@ -474,7 +585,9 @@ def main(argv=None) -> int:
         base = base_dir()
         for p in sorted(base.glob("*/status.json")) if base.exists() else []:
             st = status(p.parent.name)
-            print(f"  {p.parent.name:30s} {str(st.get('state', '?')):9s} rc={st.get('rc')} end={st.get('ended') or '-'}")
+            print(f"  {p.parent.name:24s} {str(st.get('state', '?')):9s} rc={st.get('rc')} "
+                  f"start={st.get('started') or st.get('launched') or '-'} end={st.get('ended') or '-'} "
+                  f"log={_log_size(st)}")
         return 0
     ap.print_help()
     return RC_USAGE

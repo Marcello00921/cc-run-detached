@@ -1,0 +1,14 @@
+{
+  "name": "cc-run-detached",
+  "description": "Long jobs that outlive the agent that started them, and that the next agent can still find.",
+  "owner": {
+    "name": "Marcello Zamproni"
+  },
+  "plugins": [
+    {
+      "name": "cc-run-detached",
+      "source": "./",
+      "description": "Long jobs that outlive the agent that started them, and that the next agent can still find."
+    }
+  ]
+}

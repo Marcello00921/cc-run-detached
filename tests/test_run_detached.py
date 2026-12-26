@@ -232,6 +232,106 @@ class RunDetachedTest(unittest.TestCase):
         r = subprocess.run([PY, "-X", "utf8", SCRIPT, "--status", "utf8"], capture_output=True, timeout=200)
         self.assertNotIn(b"Traceback", r.stderr)
 
+    def _await(self, condition, seconds=30):
+        end = time.time() + seconds
+        while time.time() < end:
+            if condition():
+                return True
+            time.sleep(0.2)
+        return False
+
+    def test_max_log_mb_stops_a_crash_loop(self):
+        """A supervisor that restarts a failing child forever never exits on its own."""
+        loop = ("import subprocess, sys\n"
+                "while True:\n"
+                "    subprocess.run([sys.executable, '-c', 'print(\"x\" * 200000); raise SystemExit(1)'])")
+        rd.launch("loop", [PY, "-c", loop], quiet=True, max_log_mb=0.5)
+        self.addCleanup(rd.stop, "loop")
+        self.assertEqual(rd.wait("loop", 60, quiet=True), rd.RC_FAILED)
+        st = rd.status("loop")
+        self.assertIn("over --max-log-mb 0.5", st["reason"])
+        self.assertIsNone(rd.born(st["child_pid"]), "the command is still alive")
+        size = os.path.getsize(st["log"])
+        time.sleep(2)
+        self.assertEqual(os.path.getsize(st["log"]), size, "something is still writing to the log")
+        self.assertIn("over --max-log-mb", pathlib.Path(st["log"]).read_text(encoding="utf-8")[-200:])
+
+    @unittest.skipUnless(os.name == "nt", "a process group already covers this on POSIX")
+    def test_limit_reaches_a_grandchild_whose_parent_exited(self):
+        """`taskkill /T` walks parent links, so it cannot find this one; the job object does."""
+        pidfile = pathlib.Path(self.home) / "grandchild.txt"
+        grand = "import os, time; open(%r, 'w').write(str(os.getpid())); time.sleep(60)" % str(pidfile)
+        middle = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', %r])" % grand
+        code = "import subprocess, sys, time; subprocess.run([sys.executable, '-c', %r]); time.sleep(60)" % middle
+        rd.launch("grand", [PY, "-c", code], quiet=True, max_hours=8 / 3600)
+        self.assertTrue(self._await(lambda: pidfile.exists() and pidfile.read_text()))
+        pid = int(pidfile.read_text())
+        self.addCleanup(lambda: rd.born(pid) and kill_tree(pid))
+        self.assertIsNotNone(rd.born(pid))
+        self.assertEqual(rd.wait("grand", 40, quiet=True), rd.RC_FAILED)
+        self.assertTrue(self._await(lambda: rd.born(pid) is None, 5), "the grandchild survived the limit")
+
+    def test_the_same_loop_without_a_limit_keeps_running(self):
+        """Negative control: without the limit nothing stops the job."""
+        code = "import time\nwhile True:\n    print('x' * 200000, flush=True); time.sleep(0.1)"
+        rd.launch("free", [PY, "-c", code], quiet=True)
+        self.addCleanup(rd.stop, "free")
+        log = pathlib.Path(self.home) / "free" / "log.txt"
+        self.assertTrue(self._await(lambda: log.stat().st_size > 1_500_000))
+        self.assertEqual(rd.status("free")["state"], "running")
+
+    def test_max_hours_stops_a_silent_job(self):
+        rd.launch("silent", [PY, "-c", "import time; time.sleep(90)"], quiet=True, max_hours=2 / 3600)
+        self.addCleanup(rd.stop, "silent")
+        self.assertEqual(rd.wait("silent", 40, quiet=True), rd.RC_FAILED)
+        st = rd.status("silent")
+        self.assertIn("still running after --max-hours", st["reason"])
+        self.assertIsNone(rd.born(st["child_pid"]))
+
+    def test_a_job_within_its_limits_keeps_its_own_exit_code(self):
+        rd.launch("fine", [PY, "-c", "import time, sys; time.sleep(2); sys.exit(7)"], quiet=True,
+                  max_hours=1, max_log_mb=1)
+        self.assertEqual(rd.wait("fine", 40, quiet=True), rd.RC_FAILED)
+        st = rd.status("fine")
+        self.assertEqual((st["rc"], st.get("reason")), (7, None))
+
+    def test_max_log_mb_does_not_count_an_older_run(self):
+        folder = pathlib.Path(self.home) / "again"
+        folder.mkdir()
+        (folder / "log.txt").write_bytes(b"x" * 2_000_000)
+        rd.launch("again", [PY, "-c", "import time; time.sleep(2)"], quiet=True, max_log_mb=1)
+        self.assertEqual(rd.wait("again", 40, quiet=True), rd.RC_FINISHED, rd.status("again"))
+
+    def test_one_action_per_call(self):
+        """A permission rule for `--status *` or `--wait *` must not let a launch through."""
+        marker = pathlib.Path(self.home) / "smuggled.txt"
+        run = ["--", PY, "-c", "open(%r, 'w')" % str(marker)]
+        for args in (["--status", "x", "--launch", "y"] + run, ["--wait", "x", "--launch=y"] + run,
+                     ["--wait", "x", "--_run", "y"], ["--status", "x", "--stop", "y"], ["--status", "x"] + run,
+                     ["--launch", "y", "--max-hours", "0"] + run, ["--launch", "y", "--max-log-mb", "nan"] + run,
+                     ["--status", "x", "--max-hours", "1"]):
+            r = subprocess.run([PY, SCRIPT] + args, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, rd.RC_USAGE, args)
+        self.assertFalse(marker.exists())
+        self.assertFalse((pathlib.Path(self.home) / "y").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_cmd_file_on_path_starts(self):
+        """`--launch build -- npm run build`: npm is npm.cmd, which CreateProcess does not find."""
+        tools = pathlib.Path(self.home) / "tools"
+        tools.mkdir()
+        (tools / "fakenpm.cmd").write_text("@echo ran %1 %2\r\n@exit /b 5\r\n", encoding="ascii")
+        old = os.environ["PATH"]
+        os.environ["PATH"] = str(tools) + os.pathsep + old
+        try:
+            rd.launch("npm", ["fakenpm", "run", "build"], quiet=True)
+        finally:
+            os.environ["PATH"] = old
+        rd.wait("npm", 40, quiet=True)
+        st = rd.status("npm")
+        self.assertEqual(st["rc"], 5, st)
+        self.assertIn("ran run build", pathlib.Path(st["log"]).read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

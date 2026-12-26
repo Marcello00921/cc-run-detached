@@ -2,10 +2,103 @@
 
 [![tests](https://github.com/Marcello00921/cc-run-detached/actions/workflows/tests.yml/badge.svg)](https://github.com/Marcello00921/cc-run-detached/actions/workflows/tests.yml)
 
-Run a long command **fully detached** from an AI coding agent's shell, with its state in a file,
-so the agent can check on it with short calls instead of a long blocking wait.
+**Long jobs that outlive the agent that started them, and that the next agent can still find.**
+A Claude Code plugin, or one Python file for any coding agent. Each job keeps a name, a state, an exit
+code and a log.
 
-## The problem
+Install it in Claude Code (needs `python` on your PATH):
+
+```
+/plugin install cc-run-detached --marketplace Marcello00921/cc-run-detached
+```
+
+Then start a new session and ask in your own words: *"Run the full test suite and keep it going after I close
+this."* In any later session: *"Is it still running?"*
+
+![Two Claude Code sessions. The first starts a training job and ends at 19:13:17. The job keeps running. A second session, asked "Is the training already running? How far is it?", finds the job by name and answers: epoch 3 of 9. The job finishes at 19:15:45 with exit code 0.](docs/two-sessions.png)
+
+A real run on Windows 11 with a small test script; the replies are shortened.
+
+| without it | with it |
+|---|---|
+| in unattended runs, a background command is stopped at 30 minutes by default and 2 hours at most | the job keeps running; the agent checks it with short calls |
+| a job cut off half way leaves no exit code | `finished` or `failed`, with the exit code |
+| a job detached with `nohup` has no name, so the next agent may start a second copy | `--list` shows it, and the same name refuses a second copy while the first one is running |
+| a job stuck in a crash loop fills the disk until somebody looks | `--max-log-mb` and `--max-hours` stop it and record why |
+
+It does not survive a reboot, and nothing announces the end of a job: somebody has to ask.
+
+## Without the plugin
+
+One file, Python 3.8+, no dependencies. To try it in an empty folder:
+
+```sh
+curl -fsSL -o run_detached.py https://raw.githubusercontent.com/Marcello00921/cc-run-detached/main/run_detached.py
+python run_detached.py --launch demo -- python -c "import time; time.sleep(20); print('done')"
+python run_detached.py --list
+python run_detached.py --wait demo --timeout 60
+```
+
+On Windows PowerShell type `curl.exe` instead of `curl`. If your system only has `python3`, use that name.
+
+To keep it in a project, save it as `tools/run_detached.py` and tell the agent about it in `CLAUDE.md` or
+`AGENTS.md`:
+
+```markdown
+## Long commands
+Anything that may take more than a few minutes (builds, renders, full test suites):
+- look first with `python tools/run_detached.py --list`: it may already be running;
+- start it with `python tools/run_detached.py --launch <name> --max-hours 6 --max-log-mb 200 -- <command>`;
+- check it with `--wait <name> --timeout 100`, repeated, instead of one long blocking call;
+- read `--status <name>` for the exit code and the tail of the log.
+```
+
+## Permissions
+
+The plugin's skill lets Claude look at jobs (`--list`, `--status`, `--wait`) without asking each time. Starting
+or stopping one still asks. In `claude -p` nobody can answer, so allow the skill up front:
+
+```sh
+claude -p "Is the training still running?" --allowedTools "Skill(cc-run-detached:long-job)"
+```
+
+To let an unattended run start jobs too, add `"Bash(python * --launch *)"`. **That rule allows any command**,
+because `--launch` runs whatever follows `--`. The same goes for a rule on the whole script, such as
+`Bash(python tools/run_detached.py *)`. To allow only the reading part of the single file, in
+`.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash(python tools/run_detached.py --list)",
+      "Bash(python tools/run_detached.py --status *)",
+      "Bash(python tools/run_detached.py --wait *)"
+    ]
+  }
+}
+```
+
+One call takes one action, so `--status x --launch y -- command` is refused and cannot pass through those rules.
+
+## Limits for a job that never ends
+
+`RUNNING` means that the command has not exited, not that it is making progress. A supervisor whose workers
+fail on startup can restart them for days. Both limits are optional, and set for each job:
+
+```sh
+python run_detached.py --launch train --max-hours 12 --max-log-mb 500 -- python train.py
+```
+
+- `--max-log-mb` counts what this run wrote, not what an older run with the same name left in the log.
+- Over a limit, the command and what it started are killed, `--status` says `FAILED` (exit code 3) and gives
+  the reason. On macOS / Linux a process that started its own session is not reached.
+- The watcher checks twice a second, so a very fast writer can go past the limit by what it writes in that time.
+- The limits stop working if the watcher itself is killed (see
+  [below](#when-the-watcher-dies-and-the-command-does-not)).
+- `--list` shows the start time and the log size of every job, so a job without limits is easier to notice.
+
+## Why the time limit matters
 
 In unattended runs (`claude -p`, the Agent SDK, CI, cloud sessions), Claude Code stops background
 shell commands (`run_in_background`) at a time limit: 30 minutes by default (10 in a `-p` run with a
@@ -14,8 +107,9 @@ its background time limit`. Interactive local sessions have no such limit since 
 session, a command started by a foreground subagent stops when that subagent finishes. Renders, long
 test series and builds outlive those limits and are cut off mid-way, **with no exit code**. Guide to
 the limits and the two variables that raise them:
-[Claude Code background command time limit](https://marcello00921.github.io/claude-code-background-command-time-limit/). A plain `nohup` / `start` is not enough on Windows, where a tree
-kill (`taskkill /T`, which is what tools like `tree-kill` do) still reaches a direct child.
+[Claude Code background command time limit](https://marcello00921.github.io/claude-code-background-command-time-limit/).
+A plain `nohup` / `start` is not enough on Windows, where a tree kill (`taskkill /T`, which is what tools
+like `tree-kill` do) still reaches a direct child.
 
 Long blocking waits have a second cost. While the agent sits in one long tool call, its prompt
 cache can expire, and the next request pays for a full cache rewrite.
@@ -33,19 +127,6 @@ cache can expire, and the next request pays for a full cache rewrite.
   `status.json`: `launching -> running -> finished | failed`, with the exit code. If the watcher
   is killed or the machine reboots, the next `--status` reports `failed` and gives the reason.
 
-## Install
-
-Python 3.8+ and the standard library only. From your project's root, no clone needed:
-
-```sh
-curl -fsSL --create-dirs -o tools/run_detached.py https://raw.githubusercontent.com/Marcello00921/cc-run-detached/main/run_detached.py
-python tools/run_detached.py --version
-```
-
-On Windows PowerShell type `curl.exe` instead of `curl`, and use `python3` instead of `python` if
-that is the name of the interpreter on your system. Any other folder works too: the script has no
-dependencies besides itself.
-
 ## Usage
 
 ```sh
@@ -60,7 +141,7 @@ python run_detached.py --launch e2e --cwd ./app -- pytest -x
 | exit code of `--status` / `--wait` | meaning |
 |---|---|
 | 0 | finished, command exit code 0 |
-| 3 | failed (command exit code != 0, or the watcher vanished) |
+| 3 | failed (command exit code != 0, stopped at a limit, or the watcher vanished) |
 | 4 | still running (the `--timeout` passed), or `orphaned`: watcher gone, command alive |
 | 2 | unknown name or usage error |
 
@@ -119,40 +200,18 @@ $ python run_detached.py --wait fail --timeout 30         # exit code 3
 The agent's shell was free for the whole 20 s, and the command's own exit code (7) is kept
 next to the tool's exit code (3), so a failure is never reported as "done".
 
-## Using it with Claude Code
-
-Allow the tool in `.claude/settings.json`, so the agent does not stop for a permission prompt
-on every status check:
-
-```json
-{
-  "permissions": {
-    "allow": [
-      "Bash(python tools/run_detached.py:*)"
-    ]
-  }
-}
-```
-
-Then tell the agent in `CLAUDE.md` how to use it:
-
-```markdown
-## Long commands
-Anything that may take more than a few minutes (builds, renders, full test suites):
-- start it with `python tools/run_detached.py --launch <name> -- <command>`;
-- check it with `--wait <name> --timeout 270`, repeated, instead of one long blocking call;
-- read `--status <name>` for the exit code and the tail of the log.
-```
-
 ## Platform notes
 
-- Tested on Windows 11 (Python 3.13) and Ubuntu (Python 3.14, all 16 tests). CI runs the suite
+- Tested on Windows 11 (Python 3.8 and 3.13) and Ubuntu (Python 3.14). CI runs the suite
   on Linux and Windows (Python 3.10 and 3.13) and on macOS (Python 3.13). On POSIX the survival
   test really depends on `start_new_session`: with it turned off, the job dies with the tree
   and the test fails.
 - On Windows, the liveness check uses `tasklist` and requires the watcher to be a `python`
   process, because PIDs get reused. Under heavy load a failing `tasklist` counts as "alive",
   so a dead watcher can take up to about 30 s longer to be reported.
+- On Windows the command is looked up on PATH, as your shell does (0.3.0), so
+  `--launch build -- npm run build` works (npm is `npm.cmd`) and `bash` is the one from Git when it comes
+  first on PATH. The command still runs without a shell: for pipes or `&&`, use `-- bash -c "..."`.
 - A leading `env [-u NAME] NAME=value ...` is applied by the watcher itself (0.1.2), so
   `--launch job -- env FOO=1 make` also works when no `env` executable is on PATH (PowerShell,
   cmd, Task Scheduler). Without it the command failed with `WinError 2` before it started.
@@ -169,7 +228,8 @@ python -m unittest -v
 The suite includes a survival test: a launcher process starts a job, its whole process tree is
 killed, and the job must still finish with rc 0. It also has a negative control:
 with `RUN_DETACHED_NO_DETACH=1` the command runs as a plain child, and the same kill must take
-it down. That proves the survival test can fail.
+it down. That proves the survival test can fail. The limits are tested on a real crash loop, and a job
+that keeps writing without a limit is the control.
 
 ## License
 
