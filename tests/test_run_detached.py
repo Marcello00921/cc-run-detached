@@ -36,8 +36,11 @@ class RunDetachedTest(unittest.TestCase):
         self._old = {k: os.environ.get(k) for k in ("RUN_DETACHED_HOME", rd._NO_DETACH_ENV)}
         os.environ["RUN_DETACHED_HOME"] = self.home
         os.environ.pop(rd._NO_DETACH_ENV, None)
+        # A cleanup, not tearDown: tearDown runs before the cleanups, so it deleted the status files that
+        # each test's `rd.stop` cleanup needs, and an endless job kept writing after the suite ended.
+        self.addCleanup(self._remove_home)
 
-    def tearDown(self):
+    def _remove_home(self):
         for k, v in self._old.items():
             if v is None:
                 os.environ.pop(k, None)
