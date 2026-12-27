@@ -142,7 +142,7 @@ python run_detached.py --launch e2e --cwd ./app -- pytest -x
 |---|---|
 | 0 | finished, command exit code 0 |
 | 3 | failed (command exit code != 0, stopped at a limit, or the watcher vanished) |
-| 4 | still running (the `--timeout` passed), or `orphaned`: watcher gone, command alive |
+| 4 | still running (the `--timeout` passed), `orphaned`: watcher gone, command alive, or `unreadable`: the job exists, but its status file could not be read now, so ask again |
 | 2 | unknown name or usage error |
 
 The `--timeout` is hard. The loop reads only `status.json` and checks the watcher process at most
@@ -209,6 +209,8 @@ next to the tool's exit code (3), so a failure is never reported as "done".
 - On Windows, the liveness check uses `tasklist` and requires the watcher to be a `python`
   process, because PIDs get reused. Under heavy load a failing `tasklist` counts as "alive",
   so a dead watcher can take up to about 30 s longer to be reported.
+- Windows can refuse to open `status.json` in the moment the watcher replaces it. The script tries again for
+  up to 2 s, and does not answer "unknown name" for a job that exists (0.3.1).
 - On Windows the command is looked up on PATH, as your shell does (0.3.0), so
   `--launch build -- npm run build` works (npm is `npm.cmd`) and `bash` is the one from Git when it comes
   first on PATH. The command still runs without a shell: for pipes or `&&`, use `-- bash -c "..."`.
@@ -229,7 +231,8 @@ The suite includes a survival test: a launcher process starts a job, its whole p
 killed, and the job must still finish with rc 0. It also has a negative control:
 with `RUN_DETACHED_NO_DETACH=1` the command runs as a plain child, and the same kill must take
 it down. That proves the survival test can fail. The limits are tested on a real crash loop, and a job
-that keeps writing without a limit is the control.
+that keeps writing without a limit is the control. Each test stops the jobs it started and deletes its
+folder, also when it fails.
 
 ## License
 

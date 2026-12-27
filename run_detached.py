@@ -26,7 +26,8 @@ How it works:
 writes more than that, and records why: a job stuck in a crash loop never exits on its own.
 
 Exit codes of --status / --wait: 0 finished (command rc 0) . 3 failed . 4 still running
-(the timeout passed), or the watcher is gone but the command is still alive (state "orphaned") .
+(the timeout passed), or the watcher is gone but the command is still alive (state "orphaned"), or
+the job exists but its status file could not be read (state "unreadable": ask again) .
 2 unknown name / usage error.
 
 State lives in $RUN_DETACHED_HOME, or by default in %LOCALAPPDATA%\\run-detached (Windows)
@@ -44,7 +45,7 @@ import subprocess
 import sys
 import time
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 if sys.stdout is not None:  # the detached watcher has no stdout
     try:
@@ -67,6 +68,12 @@ CONFIRM_S = float(os.environ.get("RUN_DETACHED_CONFIRM_S") or 120)
 
 # How often the watcher compares a job with its limits.
 LIMIT_CHECK_S = 0.5
+
+# Windows refuses to open status.json while another process replaces it, and refuses to replace it while
+# another process reads it. Both pass in milliseconds, so both sides try again, for up to this long.
+READ_RETRY_S = 2.0
+WRITE_RETRY_S = 5.0
+WATCHER_RETRY_S = 60.0  # the watcher: nobody else can record the exit code
 
 # Tests only: delay the watcher before it records its pid, to simulate a slow start.
 _WATCHER_DELAY_ENV = "RUN_DETACHED_WATCHER_DELAY_S"
@@ -200,7 +207,11 @@ def stop(name: str) -> int:
     """Stop a job, also one whose watcher already died. Only processes whose creation time matches
     the recorded one are killed. rc 0 = nothing left running, 3 = something is, 2 = unknown name."""
     folder = _folder(name)
-    st = _read(folder / "status.json")
+    try:
+        st = _read(folder / "status.json")
+    except StatusUnreadable as e:
+        print(f"  the status file of '{name}' could not be read now; nothing stopped, try again ({e})")
+        return RC_FAILED
     if not st:
         print("  unknown name")
         return RC_USAGE
@@ -231,7 +242,10 @@ def stop(name: str) -> int:
     if same_process(child, st.get("child_born")) or same_process(watcher, st.get("born")):
         print(f"  could not stop '{name}' (watcher pid {watcher}, command pid {child})")
         return RC_FAILED
-    st = _read(folder / "status.json") or st
+    try:
+        st = _read(folder / "status.json") or st
+    except StatusUnreadable:
+        pass
     if st.get("state") != "finished":
         st.update(state="failed", rc=None, ended=_now(), reason="stopped with --stop")
         _write(folder / "status.json", st)
@@ -249,27 +263,47 @@ def _folder(name: str) -> pathlib.Path:
     return base_dir() / name
 
 
-def _read(p: pathlib.Path) -> dict:
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+class StatusUnreadable(Exception):
+    """The status file exists, but it could not be read now."""
 
 
-def _write(p: pathlib.Path, d: dict) -> None:
+def _read(p: pathlib.Path, retry_s: float = READ_RETRY_S) -> dict:
+    """The job's status, or {} at once if there is none. "Could not read it now" is not "there is no
+    such job": up to 0.3.0 both gave {}, so --wait could answer "unknown name" for a live job, and
+    --launch could start a second copy of it."""
+    end = time.monotonic() + retry_s
+    while True:
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except (FileNotFoundError, NotADirectoryError, ValueError):  # ValueError: not a status file
+            return {}
+        except OSError as e:
+            if time.monotonic() >= end:
+                raise StatusUnreadable(str(e)) from e
+            time.sleep(0.02)
+
+
+def _unreadable(name: str, e: Exception) -> dict:
+    return {"name": name, "state": "unreadable", "rc": None,
+            "reason": f"the job exists, but its status file could not be read now; ask again ({e})"}
+
+
+def _write(p: pathlib.Path, d: dict, retry_s: float = WRITE_RETRY_S) -> None:
     """Atomic write. On Windows `os.replace` raises PermissionError while another process (a
     --wait) is reading the file; without the retry the watcher died on its final write and a
     finished command showed up as 'watcher vanished'."""
     tmp = p.with_suffix(".tmp.%d" % os.getpid())
     tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-    for i in range(50):
+    end = time.monotonic() + retry_s
+    while True:
         try:
             os.replace(tmp, p)
             return
         except PermissionError:
-            if i == 49:
+            if time.monotonic() >= end:
+                tmp.unlink()
                 raise
-            time.sleep(0.1)
+            time.sleep(0.05)
 
 
 def strip_env_prefix(cmd: list, env: dict) -> tuple:
@@ -371,7 +405,7 @@ def _wait_within_limits(p, log, st: dict, job=None):
 def _run(name: str) -> int:
     """The watcher: runs the command and records its rc."""
     folder = _folder(name)
-    st = _read(folder / "status.json")
+    st = _read(folder / "status.json", WATCHER_RETRY_S)
     cmd = st["cmd"]
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     env.pop(_NO_DETACH_ENV, None)
@@ -392,24 +426,29 @@ def _run(name: str) -> int:
         except OSError as e:
             log.write(f"could not start: {e}\n".encode("utf-8"))
             st.update(state="failed", rc=None, ended=_now(), reason=f"could not start: {e}")
-            _write(folder / "status.json", st)
+            _write(folder / "status.json", st, WATCHER_RETRY_S)
             return RC_FAILED
         job = _job_for(p) if st.get("max_hours") or st.get("max_log_mb") else None
         st.update(child_pid=p.pid, child_born=born(p.pid))
-        _write(folder / "status.json", st)
+        _write(folder / "status.json", st, WATCHER_RETRY_S)
         rc, reason = _wait_within_limits(p, log, st, job)
         if reason:
             log.write(f"\n=== {_now()} . {reason}\n".encode("utf-8"))
     st.update(state="finished" if rc == 0 else "failed", rc=rc, ended=_now())
     if reason:
         st["reason"] = reason
-    _write(folder / "status.json", st)
+    _write(folder / "status.json", st, WATCHER_RETRY_S)
     return RC_FINISHED if rc == 0 else RC_FAILED
 
 
 def launch(name: str, cmd: list, cwd=None, quiet: bool = False, max_hours=None, max_log_mb=None) -> int:
     folder = _folder(name)
-    old = _read(folder / "status.json")
+    try:
+        old = _read(folder / "status.json")
+    except StatusUnreadable as e:
+        print(f"  '{name}' exists, but its status file could not be read now, so it may be running; "
+              f"nothing launched ({e})")
+        return RC_USAGE
     if old.get("state") in ("launching", "running") and alive(old.get("pid")):
         print(f"  '{name}' is already running (pid {old.get('pid')}); nothing launched")
         return RC_USAGE
@@ -433,7 +472,10 @@ def launch(name: str, cmd: list, cwd=None, quiet: bool = False, max_hours=None, 
         return RC_FAILED
     limit = time.time() + CONFIRM_S
     while True:  # confirm the watcher wrote its pid; do not claim victory on Popen
-        st = _read(folder / "status.json")
+        try:
+            st = _read(folder / "status.json")
+        except StatusUnreadable:
+            st = {}
         if st.get("pid"):
             if not quiet:
                 print(f"  launched detached . '{name}' . watcher pid {st['pid']} . log {st['log']}")
@@ -454,7 +496,15 @@ def _start(name: str) -> int:
 
 
 def status(name: str) -> dict:
-    """Status, checking the watcher process: 'running' with a dead watcher becomes 'failed'."""
+    """Status, checking the watcher process: 'running' with a dead watcher becomes 'failed'.
+    {} = no such job."""
+    try:
+        return _status(name)
+    except StatusUnreadable as e:
+        return _unreadable(name, e)
+
+
+def _status(name: str) -> dict:
     folder = _folder(name)
     st = _read(folder / "status.json")
     if not st:
@@ -470,7 +520,10 @@ def status(name: str) -> dict:
             else:
                 st.update(state="failed", ended=_now(),
                           reason="the watcher vanished without recording an rc (killed or machine rebooted)")
-            _write(folder / "status.json", st)
+            try:
+                _write(folder / "status.json", st)
+            except PermissionError:
+                pass  # the next call works it out again
     return st
 
 
@@ -527,7 +580,10 @@ def wait(name: str, timeout: float, quiet: bool = False) -> int:
             st = status(name)
             last_check = time.time()
         else:
-            st = _read(folder / "status.json")
+            try:
+                st = _read(folder / "status.json", min(READ_RETRY_S, max(0.2, end - now)))
+            except StatusUnreadable as e:
+                st = _unreadable(name, e)
             if st.get("state") == "orphaned" and end - now >= 50.0:
                 st = status(name)
         if not st or st.get("state") in ("finished", "failed") or time.time() >= end:

@@ -45,7 +45,7 @@ or a variable for the path: the state is in the output, and a combined command n
 |---|---|
 | 0 | finished, and the command returned 0 |
 | 3 | failed, or stopped at a limit. The output says which |
-| 4 | still running |
+| 4 | still running, or `UNREADABLE`: the job exists, ask again |
 | 2 | unknown name or wrong usage |
 
 Tell the user the job's name, and say it is done only after exit code 0. If you end the turn while it runs,

@@ -9,10 +9,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import run_detached as rd  # noqa: E402
+from tests import leftovers  # noqa: E402
 
 SKILL = (ROOT / "skills" / "long-job" / "SKILL.md").read_text(encoding="utf-8")
 README = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -38,15 +40,20 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(len(found), rules.count("Bash("), "a rule of another shape: " + rules)
         self.assertEqual({flag for _, flag, _ in found}, {"--list", "--status", "--wait"})
 
+    def _clean(self, home):
+        with mock.patch.dict(os.environ, RUN_DETACHED_HOME=home):
+            leftovers.clean(home)
+
     def test_the_commands_in_the_skill_work(self):
         lines = [ln.strip() for ln in SKILL.splitlines() if ln.strip().startswith("python " + SCRIPT)]
         self.assertEqual([shlex.split(ln)[2] for ln in lines], ["--list", "--launch", "--wait"])
-        with tempfile.TemporaryDirectory() as home:
-            env = dict(os.environ, RUN_DETACHED_HOME=home)
+        home = tempfile.mkdtemp(prefix="run_detached_test_")
+        with mock.patch.dict(os.environ, RUN_DETACHED_HOME=home):
+            self.addCleanup(self._clean, home)
             for ln in lines:
                 ln = ln.replace("COMMAND ARGS", "PY -c pass").replace("NAME", "job")
                 args = [sys.executable if a == "PY" else a for a in shlex.split(ln)[2:]]
-                r = subprocess.run([sys.executable, str(ROOT / "run_detached.py")] + args, env=env,
+                r = subprocess.run([sys.executable, str(ROOT / "run_detached.py")] + args,
                                    capture_output=True, text=True, timeout=120)
                 self.assertEqual(r.returncode, 0, ln + "\n" + r.stdout + r.stderr)
 

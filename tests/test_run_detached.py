@@ -1,19 +1,22 @@
 # -*- coding: utf-8 -*-
 """Tests for run_detached. Short canaries (each under ~20 s). Run: python -m unittest"""
+import contextlib
 import json
 import os
 import pathlib
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import run_detached as rd  # noqa: E402
+from tests import leftovers  # noqa: E402
 
 PY = sys.executable
 SCRIPT = str(ROOT / "run_detached.py")
@@ -30,6 +33,33 @@ def kill_tree(pid: int) -> None:
             pass
 
 
+@contextlib.contextmanager
+def held(path):
+    """Windows: keep the file open with no sharing. Everybody else gets the same PermissionError as
+    during a swap, for as long as the test wants instead of for a moment."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                              wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    for _ in range(200):
+        h = k.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)  # GENERIC_READ, no share, OPEN_EXISTING
+        if h != wintypes.HANDLE(-1).value:
+            break
+        time.sleep(0.02)
+    else:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        k.CloseHandle(h)
+
+
+IN_USE = "only Windows refuses to open or replace a file that is in use"
+
+
 class RunDetachedTest(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="run_detached_test_")
@@ -38,15 +68,113 @@ class RunDetachedTest(unittest.TestCase):
         os.environ.pop(rd._NO_DETACH_ENV, None)
         # A cleanup, not tearDown: tearDown runs before the cleanups, so it deleted the status files that
         # each test's `rd.stop` cleanup needs, and an endless job kept writing after the suite ended.
+        # Registered first, so it runs last. It stops every job that is left, whatever the test did.
         self.addCleanup(self._remove_home)
 
     def _remove_home(self):
-        for k, v in self._old.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        shutil.rmtree(self.home, ignore_errors=True)
+        try:
+            leftovers.clean(self.home)
+        finally:
+            for k, v in self._old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def _hold_for(self, path, seconds):
+        """Hold the file from another thread. Returns once it is held."""
+        ready = threading.Event()
+
+        def run():
+            with held(path):
+                ready.set()
+                time.sleep(seconds)
+        t = threading.Thread(target=run)
+        t.start()
+        self.addCleanup(t.join)
+        self.assertTrue(ready.wait(60), "could not hold the status file")
+
+    def _job_file(self, name, **status):
+        folder = pathlib.Path(self.home) / name
+        folder.mkdir()
+        path = folder / "status.json"
+        path.write_text(json.dumps(dict(status, name=name)), encoding="utf-8")
+        return path
+
+    def test_a_read_refused_for_a_moment_is_not_an_unknown_name(self):
+        self._job_file("busy", state="finished", rc=0)
+        real, refused = pathlib.Path.read_text, []
+
+        def read_text(path, *a, **k):
+            if path.name == "status.json" and len(refused) < 3:
+                refused.append(path)
+                raise PermissionError(13, "Permission denied")
+            return real(path, *a, **k)
+        with mock.patch.object(pathlib.Path, "read_text", read_text):
+            self.assertEqual(rd.wait("busy", 10, quiet=True), rd.RC_FINISHED)
+            self.assertEqual(len(refused), 3)
+            refused.clear()  # --status reads once; the loop of --wait would hide a missing retry
+            self.assertEqual(rd.status("busy").get("state"), "finished")
+            self.assertEqual(len(refused), 3)
+
+    def test_an_unknown_name_is_answered_without_waiting(self):
+        with mock.patch.object(rd.time, "sleep", side_effect=AssertionError("it waited")):
+            self.assertEqual(rd.wait("does_not_exist", 60, quiet=True), rd.RC_USAGE)
+            self.assertEqual(rd.status("does_not_exist"), {})
+
+    @unittest.skipUnless(os.name == "nt", IN_USE)
+    def test_wait_while_the_status_file_is_in_use(self):
+        self._hold_for(self._job_file("inuse", state="finished", rc=0), 1)
+        self.assertEqual(rd.wait("inuse", 10, quiet=True), rd.RC_FINISHED)
+
+    @unittest.skipUnless(os.name == "nt", IN_USE)
+    def test_launch_does_not_start_a_second_copy_while_the_status_file_is_in_use(self):
+        st = self._start_long("one")
+        self._hold_for(pathlib.Path(self.home) / "one" / "status.json", 1)
+        self.assertEqual(rd.launch("one", [PY, "-c", "pass"], quiet=True), rd.RC_USAGE)
+        self.assertEqual(rd.status("one")["child_pid"], st["child_pid"])
+
+    @unittest.skipUnless(os.name == "nt", IN_USE)
+    def test_a_status_file_that_stays_in_use(self):
+        """Nothing may say that the job does not exist, or act as if it did not."""
+        with held(self._job_file("stuck", state="finished", rc=0)):
+            self.assertEqual(rd.wait("stuck", 0.5, quiet=True), rd.RC_RUNNING)
+            st = rd.status("stuck")
+            self.assertEqual((st["state"], rd.rc_of(st)), ("unreadable", rd.RC_RUNNING))
+            self.assertEqual(rd.stop("stuck"), rd.RC_FAILED)
+            self.assertEqual(rd.launch("stuck", [PY, "-c", "pass"], quiet=True), rd.RC_USAGE)
+        self.assertEqual(rd.status("stuck")["state"], "finished")
+
+    @unittest.skipUnless(os.name == "nt", IN_USE)
+    def test_the_exit_code_is_recorded_after_the_status_file_was_in_use(self):
+        """The watcher gave up after 5 s, and a command that had finished was reported as failed."""
+        go = pathlib.Path(self.home) / "go"
+        code = "import os, time\nwhile not os.path.exists(%r): time.sleep(0.1)" % str(go)
+        rd.launch("late", [PY, "-c", code], quiet=True)
+        st = rd.status("late")
+        with held(pathlib.Path(self.home) / "late" / "status.json"):
+            go.write_text("")
+            self.assertTrue(self._await(lambda: rd.born(st["child_pid"]) is None), "the command did not end")
+            time.sleep(8)
+        self.assertEqual(rd.wait("late", 30, quiet=True), rd.RC_FINISHED, rd.status("late"))
+
+    def test_a_failing_test_leaves_nothing_behind(self):
+        seen = {}
+
+        class Fails(RunDetachedTest):
+            def runTest(self):
+                rd.launch("endless", [PY, "-c", "while True: print('x' * 1000)"], quiet=True)
+                seen.update(rd.status("endless"), home=self.home)
+                self.fail("on purpose")
+        # If the cleanup under test does not work, this one still ends the job.
+        self.addCleanup(lambda: rd.same_process(seen.get("child_pid"), seen.get("child_born"))
+                        and rd.kill_tree(seen["child_pid"]))
+        result = unittest.TestResult()
+        Fails().run(result)
+        self.assertEqual((len(result.failures), result.errors), (1, []))
+        self.assertIsNone(rd.born(seen["child_pid"]), "the command is still running")
+        self.assertIsNone(rd.born(seen["pid"]), "the watcher is still running")
+        self.assertFalse(os.path.exists(seen["home"]))
 
     def test_launch_returns_while_command_runs(self):
         # State, not wall-clock: a loaded machine can take seconds just to start Python.
@@ -141,6 +269,8 @@ class RunDetachedTest(unittest.TestCase):
         extra = {} if os.name == "nt" else {"start_new_session": True}
         launcher = subprocess.Popen([PY, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     env=dict(os.environ), **extra)
+        self.addCleanup(launcher.wait)
+        self.addCleanup(lambda: launcher.poll() is None and kill_tree(launcher.pid))
         status_file = pathlib.Path(self.home) / name / "status.json"
         child = None
         for _ in range(150):  # wait until the command is up before killing
@@ -180,7 +310,9 @@ class RunDetachedTest(unittest.TestCase):
         for _ in range(150):
             st = rd.status(name)
             if st.get("child_pid"):
-                self.addCleanup(rd.stop, name)
+                # By pid: a second launch under this name would replace the status file.
+                self.addCleanup(lambda: rd.same_process(st["child_pid"], st["child_born"])
+                                and rd.kill_tree(st["child_pid"]))
                 return st
             time.sleep(0.1)
         self.fail("the command did not start within 15 s")
