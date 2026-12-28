@@ -107,7 +107,7 @@ its background time limit`. Interactive local sessions have no such limit since 
 session, a command started by a foreground subagent stops when that subagent finishes. Renders, long
 test series and builds outlive those limits and are cut off mid-way, **with no exit code**. Guide to
 the limits and the two variables that raise them:
-[Claude Code background command time limit](https://marcello00921.github.io/claude-code-background-command-time-limit/).
+[Claude Code background command time limit](https://marcellozamproni.com/claude-code-background-command-time-limit/).
 A plain `nohup` / `start` is not enough on Windows, where a tree kill (`taskkill /T`, which is what tools
 like `tree-kill` do) still reaches a direct child.
 
