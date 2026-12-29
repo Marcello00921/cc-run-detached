@@ -6,7 +6,7 @@
 A Claude Code plugin, or one Python file for any coding agent. Each job keeps a name, a state, an exit
 code and a log.
 
-Install it in Claude Code (needs `python` on your PATH):
+Install it inside Claude Code 2.1.275 or later (needs `python` on your PATH):
 
 ```
 /plugin install cc-run-detached --marketplace Marcello00921/cc-run-detached
