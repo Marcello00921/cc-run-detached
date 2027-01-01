@@ -61,6 +61,27 @@ def held(path):
 IN_USE = "only Windows refuses to open or replace a file that is in use"
 
 
+class ReusedPidTest(unittest.TestCase):
+    def _write_old(self, home, name):
+        folder = pathlib.Path(home) / name
+        folder.mkdir(parents=True)
+        (folder / "status.json").write_text(json.dumps({"name": name, "state": "running", "rc": None, "cmd": ["x"], "pid": os.getpid(), "born": "1", "log": str(folder / "log.txt")}), encoding="utf-8")
+
+    def test_reused_pid_status_and_launch(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"RUN_DETACHED_HOME": home}):
+            self._write_old(home, "old")
+            self.assertEqual(rd.status("old")["state"], "failed")
+            self.assertEqual(rd.rc_of(rd.status("old")), rd.RC_FAILED)
+            self._write_old(home, "old2")
+            self.assertEqual(rd.launch("old2", [PY, "-c", "pass"]), rd.RC_FINISHED)
+            self.assertEqual(rd.wait("old2", 30, quiet=True), rd.RC_FINISHED)
+
+    def test_unreadable_born_keeps_old_answer(self):
+        with mock.patch.object(rd, "born", return_value=None):
+            self.assertTrue(rd.watcher_alive({"pid": os.getpid(), "born": "1"}))
+        self.assertTrue(rd.watcher_alive({"pid": os.getpid()}))
+
+
 class RunDetachedTest(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="run_detached_test_")
