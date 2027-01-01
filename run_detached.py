@@ -551,6 +551,25 @@ def _log_size(st: dict) -> str:
     return f"{n / 1e6:.1f}MB" if n >= 1e6 else f"{n / 1e3:.1f}kB"
 
 
+def _json_status(st: dict):
+    if not st:
+        return None
+    try:
+        log_bytes = os.path.getsize(st["log"])
+    except (KeyError, OSError, TypeError):
+        log_bytes = None
+    return {
+        "name": st.get("name"),
+        "state": st.get("state"),
+        "rc": st.get("rc"),
+        "started": st.get("started") or st.get("launched"),
+        "ended": st.get("ended"),
+        "reason": st.get("reason"),
+        "log": st.get("log"),
+        "log_bytes": log_bytes,
+    }
+
+
 def show(st: dict, tail: int = 5) -> None:
     if not st:
         print("  unknown name")
@@ -616,8 +635,12 @@ def main(argv=None) -> int:
     ap.add_argument("--max-log-mb", type=_positive, metavar="MB",
                     help="with --launch: kill the command once it has written MB megabytes to the log")
     ap.add_argument("--timeout", type=float, default=270.0, help="seconds for --wait (default 270)")
+    ap.add_argument("--json", action="store_true",
+                    help="with --status or --list: output JSON without the command line")
     ap.add_argument("--version", action="version", version=__version__)
     a = ap.parse_args(argv)
+    if a.json and not (a.status or a.list):
+        ap.error("--json only goes with --status or --list")
     if not a.launch and (cmd or a.max_hours or a.max_log_mb):
         ap.error("--max-hours, --max-log-mb and a command after -- only go with --launch")
     if a._start:
@@ -633,17 +656,24 @@ def main(argv=None) -> int:
         return stop(a.stop)
     if a.status:
         st = status(a.status)
-        show(st)
+        if a.json:
+            print(json.dumps(_json_status(st), ensure_ascii=False))
+        else:
+            show(st)
         return rc_of(st)
     if a.wait:
         return wait(a.wait, a.timeout)
     if a.list:
         base = base_dir()
-        for p in sorted(base.glob("*/status.json")) if base.exists() else []:
-            st = status(p.parent.name)
-            print(f"  {p.parent.name:24s} {str(st.get('state', '?')):9s} rc={st.get('rc')} "
-                  f"start={st.get('started') or st.get('launched') or '-'} end={st.get('ended') or '-'} "
-                  f"log={_log_size(st)}")
+        paths = sorted(base.glob("*/status.json")) if base.exists() else []
+        if a.json:
+            print(json.dumps([_json_status(status(p.parent.name)) for p in paths], ensure_ascii=False))
+        else:
+            for p in paths:
+                st = status(p.parent.name)
+                print(f"  {p.parent.name:24s} {str(st.get('state', '?')):9s} rc={st.get('rc')} "
+                      f"start={st.get('started') or st.get('launched') or '-'} end={st.get('ended') or '-'} "
+                      f"log={_log_size(st)}")
         return 0
     ap.print_help()
     return RC_USAGE

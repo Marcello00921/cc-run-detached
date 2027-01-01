@@ -132,8 +132,10 @@ cache can expire, and the next request pays for a full cache rewrite.
 ```sh
 python run_detached.py --launch build -- npm run build      # returns at once
 python run_detached.py --status build                       # state, rc, last 5 log lines
+python run_detached.py --status build --json                # one JSON object
 python run_detached.py --wait build --timeout 270           # blocks at most 270 s
 python run_detached.py --list
+python run_detached.py --list --json                        # a JSON array
 python run_detached.py --stop build                         # kill the job and what it started
 python run_detached.py --launch e2e --cwd ./app -- pytest -x
 ```
@@ -144,6 +146,14 @@ python run_detached.py --launch e2e --cwd ./app -- pytest -x
 | 3 | failed (command exit code != 0, stopped at a limit, or the watcher vanished) |
 | 4 | still running (the `--timeout` passed), `orphaned`: watcher gone, command alive, or `unreadable`: the job exists, but its status file could not be read now, so ask again |
 | 2 | unknown name or usage error |
+
+`--status NAME --json` prints an object with exactly the keys `name`, `state`, `rc`, `started`, `ended`,
+`reason`, `log`, and `log_bytes`. Unknown values are `null`; `started` falls back to the launch time, and
+`log_bytes` is the log size in bytes. An unknown name prints `null` with the usual exit code 2.
+`--list --json` prints the same objects in text order, or `[]` when there are no jobs. JSON output omits
+the command line and log tail, so tokens in them are not exposed. `--json` is valid only with `--status`
+or `--list`; using it with `--launch`, `--stop`, or `--wait` is a usage error (exit code 2) and starts
+nothing. Text output and exit codes are otherwise unchanged.
 
 The `--timeout` is hard. The loop reads only `status.json` and checks the watcher process at most
 every 30 s, so an agent waiting in slices of about 270 s stays inside a 5-minute prompt-cache
