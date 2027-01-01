@@ -459,6 +459,29 @@ class RunDetachedTest(unittest.TestCase):
                 self.assertEqual(rd.status(name)["state"], "running")
                 self.assertEqual(rd.launch(name, [PY, "-c", "pass"], quiet=True), rd.RC_USAGE)
 
+    def _live_process(self):
+        """Stands in for a watcher. Never this process: tearDown stops the watchers that are still alive."""
+        p = subprocess.Popen([PY, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p.pid
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "only Linux works the date out from the clock")
+    def test_clock_change_does_not_make_a_live_watcher_look_dead(self):
+        pid = self._live_process()
+        self._record_watcher("clock", pid=pid, born=rd.born(pid))
+        with mock.patch.object(rd, "_ps_born", return_value="Fri Jan  1 00:00:02 2027"):  # ps after the change
+            self.assertEqual(rd.status("clock")["state"], "running")
+            self.assertEqual(rd.launch("clock", [PY, "-c", "pass"], quiet=True), rd.RC_USAGE)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the saved form changed only on Linux")
+    def test_job_started_by_an_older_version_is_still_recognized(self):
+        pid = self._live_process()
+        self._record_watcher("older", pid=pid, born=rd._ps_born(pid))
+        self.assertEqual(rd.status("older")["state"], "running")
+        self.assertTrue(rd.same_process(pid, rd._ps_born(pid)))
+        self.assertFalse(rd.same_process(pid, "Fri Jan  1 00:00:02 2027"))
+
     def test_stop_never_kills_a_reused_pid(self):
         """The recorded pid now belongs to another process (here: this test)."""
         folder = pathlib.Path(self.home) / "reused"

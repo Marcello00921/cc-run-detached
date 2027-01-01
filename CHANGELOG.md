@@ -2,6 +2,17 @@
 
 0.3.0: see the [release notes](https://github.com/Marcello00921/cc-run-detached/releases/tag/v0.3.0). Before that: the commit history.
 
+## Unreleased
+
+Fixed:
+
+- After a reboot or a crash, a dead job could stay `RUNNING`, and `--launch` refused to start it again, if the
+  system gave the PID of its watcher to another process. Both now compare the creation time of that process
+  with the saved one, by @Aditya27-02 (#4).
+- On Linux the saved creation time was a date that `ps` works out from the system clock. When the clock was
+  corrected, `--stop` did not recognize a live job. It is now the boot and the clock tick in which the process
+  started. Jobs started by an older version are still recognized.
+
 ## 0.4.0
 
 Added:

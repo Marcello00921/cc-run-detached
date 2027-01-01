@@ -152,6 +152,28 @@ def alive(pid) -> bool:
     return False
 
 
+_BOOT = "boot "  # how a token made from /proc starts
+
+
+def _proc_born(pid) -> str:
+    """Linux: the boot and the clock tick in which the process started. `ps` prints that start as a date,
+    which it works out from the system clock: when the clock is corrected, the date of a live process changes."""
+    stat = pathlib.Path(f"/proc/{int(pid)}/stat").read_text(errors="replace")
+    fields = stat.rpartition(")")[2].split()  # the program name, in parentheses, can hold spaces
+    if fields[0] in "ZX":  # exited, not reaped yet
+        return ""
+    return f"{_BOOT}{pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()} {fields[19]}"
+
+
+def _ps_born(pid):
+    r = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(int(pid))], capture_output=True,
+                       text=True, errors="replace", timeout=15, env=dict(os.environ, LC_ALL="C", TZ="UTC"))
+    parts = r.stdout.split(None, 1)
+    if len(parts) != 2 or parts[0].startswith("Z"):  # Z = exited, not reaped yet
+        return None
+    return parts[1].strip()
+
+
 def born(pid):
     """A token for THIS process (its creation time), or None if the pid is not running. A bare pid
     is not enough to kill or to report on: the OS hands it to another process later."""
@@ -176,14 +198,27 @@ def born(pid):
                 return str((t[0].dwHighDateTime << 32) | t[0].dwLowDateTime)
             finally:
                 k.CloseHandle(wintypes.HANDLE(h))
-        r = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(int(pid))], capture_output=True,
-                           text=True, errors="replace", timeout=15, env=dict(os.environ, LC_ALL="C", TZ="UTC"))
-        parts = r.stdout.split(None, 1)
-        if len(parts) != 2 or parts[0].startswith("Z"):  # Z = exited, not reaped yet
-            return None
-        return parts[1].strip()
+        if sys.platform.startswith("linux"):
+            try:
+                return _proc_born(pid) or None
+            except (OSError, IndexError):
+                pass  # no /proc here, or the process is gone: ps answers both
+        return _ps_born(pid)
     except Exception:
         return None
+
+
+def _is_born(pid, token):
+    """Is the live process the one the token was saved for? None = its creation time cannot be read."""
+    current = born(pid)
+    if current is None or current == token:
+        return None if current is None else True
+    if current.startswith(_BOOT) and not str(token).startswith(_BOOT):
+        try:
+            return _ps_born(pid) == token  # saved by 0.4.0 or older
+        except Exception:
+            return None
+    return False
 
 
 def _watcher_alive(st: dict) -> bool:
@@ -193,13 +228,12 @@ def _watcher_alive(st: dict) -> bool:
     recorded = st.get("born")
     if not recorded:
         return True  # legacy status without a creation time
-    current = born(pid)
     # A failed lookup does not prove the watcher is gone.
-    return current is None or current == recorded
+    return _is_born(pid, recorded) is not False
 
 
 def same_process(pid, token) -> bool:
-    return bool(token) and born(pid) == token
+    return bool(token) and _is_born(pid, token) is True
 
 
 def kill_tree(pid) -> None:
