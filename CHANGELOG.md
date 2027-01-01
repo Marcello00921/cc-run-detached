@@ -12,6 +12,8 @@ Fixed:
 - On Linux the saved creation time was a date that `ps` works out from the system clock. When the clock was
   corrected, `--stop` did not recognize a live job. It is now the boot and the clock tick in which the process
   started. Jobs started by an older version are still recognized.
+- A bad `RUN_DETACHED_CONFIRM_S`, such as `2m`, no longer breaks `--status`, `--list`, `--wait` and `--stop`.
+  `--launch` says so in one line and waits the default 120 s, by @Hardik-droid (#7).
 
 ## 0.4.0
 
