@@ -102,6 +102,9 @@ class RunDetachedTest(unittest.TestCase):
         path.write_text(json.dumps(dict(status, name=name)), encoding="utf-8")
         return path
 
+    def _cli(self, *args):
+        return subprocess.run([PY, SCRIPT] + list(args), capture_output=True, text=True, timeout=60)
+
     def test_a_read_refused_for_a_moment_is_not_an_unknown_name(self):
         self._job_file("busy", state="finished", rc=0)
         real, refused = pathlib.Path.read_text, []
@@ -259,6 +262,93 @@ class RunDetachedTest(unittest.TestCase):
         self.assertIn("FINISHED", r.stdout)
         r = subprocess.run([PY, SCRIPT, "--list"], capture_output=True, text=True, timeout=60)
         self.assertIn("cli", r.stdout)
+
+    def test_cli_json_status_finished_failed_and_unknown(self):
+        finished_log = pathlib.Path(self.home) / "finished.log"
+        finished_log.write_bytes(b"done\n")
+        self._job_file("finished", state="finished", rc=0, launched="launched-at",
+                       ended="ended-at", log=str(finished_log),
+                       cmd=["do-not-print", "--token", "secret-token"])
+        r = self._cli("--status", "finished", "--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout), {
+            "name": "finished", "state": "finished", "rc": 0,
+            "started": "launched-at", "ended": "ended-at", "reason": None,
+            "log": str(finished_log), "log_bytes": 5,
+        })
+        self.assertNotIn("do-not-print", r.stdout)
+        self.assertNotIn("secret-token", r.stdout)
+
+        failed_log = pathlib.Path(self.home) / "failed.log"
+        failed_log.write_bytes(b"boom\n")
+        self._job_file("failed", state="failed", rc=7, started="started-at",
+                       ended="failed-at", reason="failed reason", log=str(failed_log),
+                       cmd=["failed-command", "--token", "failed-secret"])
+        r = self._cli("--status", "failed", "--json")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout), {
+            "name": "failed", "state": "failed", "rc": 7,
+            "started": "started-at", "ended": "failed-at", "reason": "failed reason",
+            "log": str(failed_log), "log_bytes": 5,
+        })
+        self.assertNotIn("failed-command", r.stdout)
+        self.assertNotIn("failed-secret", r.stdout)
+
+        r = self._cli("--status", "unknown", "--json")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "null\n")
+
+    def test_cli_json_list_empty_and_text_order(self):
+        r = self._cli("--list", "--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout), [])
+
+        for name in ("z-last", "a-first"):
+            log = pathlib.Path(self.home) / (name + ".log")
+            log.write_bytes(name.encode("utf-8"))
+            self._job_file(name, state="finished", rc=0, launched=name + "-launched",
+                           log=str(log), cmd=["command-" + name, "token-" + name])
+        r = self._cli("--list", "--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        listed = json.loads(r.stdout)
+        self.assertEqual([item["name"] for item in listed], ["a-first", "z-last"])
+        for item in listed:
+            self.assertEqual(set(item), {"name", "state", "rc", "started", "ended",
+                                         "reason", "log", "log_bytes"})
+            self.assertIsInstance(item["log_bytes"], int)
+            status = self._cli("--status", item["name"], "--json")
+            self.assertEqual(json.loads(status.stdout), item)
+        self.assertNotIn("token-", r.stdout)
+        self.assertNotIn("command-", r.stdout)
+
+    def test_cli_json_list_preserves_name_for_empty_status(self):
+        folder = pathlib.Path(self.home) / "broken"
+        folder.mkdir()
+        (folder / "status.json").write_text("", encoding="utf-8")
+
+        r = self._cli("--list", "--json")
+
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout), [{
+            "name": "broken", "state": None, "rc": None, "started": None,
+            "ended": None, "reason": None, "log": None, "log_bytes": None,
+        }])
+
+    def test_cli_json_rejects_launch_stop_and_wait(self):
+        marker = pathlib.Path(self.home) / "should-not-start"
+        self._job_file("victim", state="finished", rc=0)
+        cases = [
+            ["--launch", "json-launch", "--json", "--", PY, "-c", "open(%r, 'w')" % str(marker)],
+            ["--stop", "victim", "--json"],
+            ["--wait", "victim", "--json"],
+        ]
+        for args in cases:
+            r = self._cli(*args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertNotIn("unrecognized arguments: --json", r.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse((pathlib.Path(self.home) / "json-launch").exists())
+        self.assertEqual(rd.status("victim")["state"], "finished")
 
     def _survives_tree_kill(self, name: str) -> bool:
         """A launcher (the role of the agent's background shell) calls --launch and stays alive;
