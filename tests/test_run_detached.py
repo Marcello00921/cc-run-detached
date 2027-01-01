@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for run_detached. Short canaries (each under ~20 s). Run: python -m unittest"""
 import contextlib
+import io
 import json
 import os
 import pathlib
@@ -449,6 +450,47 @@ class RunDetachedTest(unittest.TestCase):
             self.assertEqual(r.returncode, rd.RC_USAGE, args)
         self.assertFalse(marker.exists())
         self.assertFalse((pathlib.Path(self.home) / "y").exists())
+
+    def _everything_shown(self, name, cmd, cwd=None):
+        """Launch, wait, and return (reason, all that --status prints plus the whole log)."""
+        rd.launch(name, cmd, cwd=cwd, quiet=True)
+        rd.wait(name, 40, quiet=True)
+        st = rd.status(name)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rd.show(st)
+        log = pathlib.Path(st["log"]).read_text(encoding="utf-8", errors="replace")
+        return st.get("reason") or "", out.getvalue() + log
+
+    def test_a_command_that_does_not_start_is_not_repeated(self):
+        """POSIX puts the "program name" in the error: with one argument, that is the whole command."""
+        mark = "CANARY-abc123"
+        curl = "curl -H 'Authorization: Bearer %s' https://example.invalid" % mark
+        for name, cmd, hint in (("one", [curl], "one argument"),
+                                ("after_env", ["env", "A=1", curl], "one argument"),
+                                ("long", [curl + "/" + "a" * 400], "one argument"),
+                                ("variable", ["API_TOKEN=" + mark, "curl"], "env NAME=value"),
+                                ("spaces", ["no such " + mark, "x"], "not shown")):
+            with self.subTest(name):
+                reason, shown = self._everything_shown(name, cmd)
+                self.assertTrue(reason.startswith("could not start: ["), reason)
+                self.assertIn(hint, reason)
+                self.assertNotIn(mark, reason + shown)
+
+    def test_a_command_that_starts_is_not_repeated(self):
+        reason, shown = self._everything_shown("ok", [PY, "-c", "print('hi')", "CANARY-abc123"])
+        self.assertEqual(reason, "")
+        self.assertIn("hi", shown)
+        self.assertNotIn("CANARY-abc123", shown)
+
+    def test_the_reason_still_names_a_program_or_a_folder_that_is_missing(self):
+        self.assertIn("'no-such-program'", self._everything_shown("typo", ["no-such-program", "all"])[0])
+        gone = pathlib.Path(self.home) / "a folder"
+        gone.mkdir()
+        gone = gone.resolve()
+        gone.rmdir()
+        reason, _ = self._everything_shown("cwd", [PY, "-c", "pass"], cwd=str(gone))
+        self.assertIn(repr(str(gone)), reason)
 
     @unittest.skipUnless(os.name == "nt", "Windows only")
     def test_cmd_file_on_path_starts(self):

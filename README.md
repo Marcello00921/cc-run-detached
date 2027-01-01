@@ -211,6 +211,9 @@ next to the tool's exit code (3), so a failure is never reported as "done".
   so a dead watcher can take up to about 30 s longer to be reported.
 - Windows can refuse to open `status.json` in the moment the watcher replaces it. The script tries again for
   up to 2 s, and does not answer "unknown name" for a job that exists (0.3.1).
+- The command is stored as you typed it in `status.json` (field `cmd`), because the watcher reads it from
+  there. `--status`, `--wait`, `--list` and the lines this tool adds to `log.txt` do not show it (0.3.2), but
+  what the command itself prints goes to the log. Keep tokens in environment variables, not in the command.
 - On Windows the command is looked up on PATH, as your shell does (0.3.0), so
   `--launch build -- npm run build` works (npm is `npm.cmd`) and `bash` is the one from Git when it comes
   first on PATH. The command still runs without a shell: for pipes or `&&`, use `-- bash -c "..."`.

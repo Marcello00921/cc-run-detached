@@ -2,6 +2,23 @@
 
 0.3.0: see the [release notes](https://github.com/Marcello00921/cc-run-detached/releases/tag/v0.3.0). Before that: the commit history.
 
+## 0.3.2
+
+Fixed:
+
+- `--status` and `--wait` could print the command, with any token in it. On macOS and Linux this happened in
+  the reason of a command that did not start, if the whole command was passed as one argument
+  (`-- "curl -H 'Authorization: ...' url"`) or began with `NAME=value`. On every system it happened through
+  the first line of `log.txt`, when the log was short enough for `--status` to show that line. The reason and
+  the log no longer carry the command. It is still stored in `status.json` (field `cmd`).
+- Logs and status files written by an older version are not changed. If a token went into one, delete the
+  job's folder and replace the token.
+
+Changed:
+
+- The reason of a command that did not start says what to do in those two cases. On Windows it now names
+  the program that was not found.
+
 ## 0.3.1
 
 Fixed, Windows only:

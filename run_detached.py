@@ -34,6 +34,7 @@ State lives in $RUN_DETACHED_HOME, or by default in %LOCALAPPDATA%\\run-detached
 or $XDG_CACHE_HOME/run-detached (~/.cache/run-detached) elsewhere.
 """
 import argparse
+import errno
 import json
 import math
 import os
@@ -45,7 +46,7 @@ import subprocess
 import sys
 import time
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 if sys.stdout is not None:  # the detached watcher has no stdout
     try:
@@ -402,6 +403,25 @@ def _wait_within_limits(p, log, st: dict, job=None):
         return None, reason
 
 
+def _start_error(e: OSError, cmd: list, cwd) -> str:
+    """Why the command did not start, without the command itself. On POSIX the text of the error carries
+    what was taken for the program name. When the whole command comes as one argument, that is all of it,
+    with any token in it, and --status prints the reason."""
+    code = f"WinError {e.winerror}" if getattr(e, "winerror", None) else f"Errno {e.errno}"
+    text = f"could not start: [{code}] {e.strerror}"
+    program = str(cmd[0])
+    if cwd and not os.path.isdir(cwd):
+        return f"{text}: {str(cwd)!r}"
+    if re.fullmatch(r"[\w.+/\\:~-]+", program):
+        return f"{text}: {program!r}"
+    if e.errno in (errno.ENOENT, errno.ENAMETOOLONG):
+        if re.match(r"[A-Za-z_]\w*=", program):
+            return text + "; to set a variable, use: -- env NAME=value command"
+        if len(cmd) == 1:
+            return text + '; the command came as one argument: pass each word separately, or use: -- bash -c "..."'
+    return text + " (program name not shown)"
+
+
 def _run(name: str) -> int:
     """The watcher: runs the command and records its rc."""
     folder = _folder(name)
@@ -415,7 +435,8 @@ def _run(name: str) -> int:
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
     st.update(state="running", pid=os.getpid(), born=born(os.getpid()), started=_now())
     with open(folder / "log.txt", "ab") as log:
-        log.write(f"=== {_now()} . {cmd}\n".encode("utf-8"))
+        # Not the command: --status prints the end of the log, and a command line can carry a token.
+        log.write(f"=== {_now()} . started\n".encode("utf-8"))
         log.flush()
         try:
             cmd, env = strip_env_prefix(cmd, env)
@@ -424,8 +445,9 @@ def _run(name: str) -> int:
                                  cwd=st.get("cwd") or None, env=env, creationflags=no_window,
                                  start_new_session=os.name != "nt" and not _no_detach())  # own group, for --stop
         except OSError as e:
-            log.write(f"could not start: {e}\n".encode("utf-8"))
-            st.update(state="failed", rc=None, ended=_now(), reason=f"could not start: {e}")
+            reason = _start_error(e, cmd, st.get("cwd"))
+            log.write(f"{reason}\n".encode("utf-8"))
+            st.update(state="failed", rc=None, ended=_now(), reason=reason)
             _write(folder / "status.json", st, WATCHER_RETRY_S)
             return RC_FAILED
         job = _job_for(p) if st.get("max_hours") or st.get("max_log_mb") else None
