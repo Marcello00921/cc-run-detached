@@ -65,7 +65,7 @@ _NO_DETACH_ENV = "RUN_DETACHED_NO_DETACH"
 # fixed 10 s: on a starved machine (a below-normal priority process can take well over 10 s just to
 # start Python) the watcher recorded its pid at 19 s, --launch reported "failed" (rc 3) and the
 # command then ran to completion with rc 0. Override with RUN_DETACHED_CONFIRM_S.
-CONFIRM_S = float(os.environ.get("RUN_DETACHED_CONFIRM_S") or 120)
+CONFIRM_S = 120.0
 
 # How often the watcher compares a job with its limits.
 LIMIT_CHECK_S = 0.5
@@ -524,6 +524,7 @@ def launch(name: str, cmd: list, cwd=None, quiet: bool = False, max_hours=None, 
         print(f"  the command of '{name}' is still running (pid {old.get('child_pid')}); nothing "
               f"launched. Stop it with --stop {name}")
         return RC_USAGE
+    confirm_s = _confirm_s()
     folder.mkdir(parents=True, exist_ok=True)
     _write(folder / "status.json", {"name": name, "state": "launching", "cmd": list(cmd), "rc": None,
                                     "cwd": str(pathlib.Path(cwd or os.getcwd()).resolve()),
@@ -538,7 +539,7 @@ def launch(name: str, cmd: list, cwd=None, quiet: bool = False, max_hours=None, 
     if r.returncode != 0:
         print(f"  starter failed rc={r.returncode}: {(r.stderr or r.stdout)[-400:]}")
         return RC_FAILED
-    limit = time.time() + CONFIRM_S
+    limit = time.time() + confirm_s
     while True:  # confirm the watcher wrote its pid; do not claim victory on Popen
         try:
             st = _read(folder / "status.json")
@@ -552,7 +553,7 @@ def launch(name: str, cmd: list, cwd=None, quiet: bool = False, max_hours=None, 
         if time.time() >= limit:
             break
         time.sleep(0.2)
-    print(f"  watcher did not record its pid within {CONFIRM_S:.0f} s; see {folder / 'log.txt'}")
+    print(f"  watcher did not record its pid within {confirm_s:.0f} s; see {folder / 'log.txt'}")
     return RC_FAILED
 
 
@@ -612,6 +613,16 @@ def _positive(text: str) -> float:
     if not (math.isfinite(n) and n > 0):
         raise argparse.ArgumentTypeError(f"must be a number above 0, not {text!r}")
     return n
+
+
+def _confirm_s() -> float:
+    value = os.environ.get("RUN_DETACHED_CONFIRM_S")
+    if value is not None:
+        try:
+            return _positive(value)
+        except argparse.ArgumentTypeError:
+            print(f"  invalid RUN_DETACHED_CONFIRM_S={value!a}; using {CONFIRM_S:g} s", file=sys.stderr)
+    return CONFIRM_S
 
 
 def _log_size(st: dict) -> str:

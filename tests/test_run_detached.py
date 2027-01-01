@@ -263,6 +263,59 @@ class RunDetachedTest(unittest.TestCase):
         r = subprocess.run([PY, SCRIPT, "--list"], capture_output=True, text=True, timeout=60)
         self.assertIn("cli", r.stdout)
 
+    def test_bad_confirmation_does_not_affect_other_commands(self):
+        with mock.patch.dict(os.environ, RUN_DETACHED_CONFIRM_S="2m"):
+            for args, code, output in ((["--list", "--json"], 0, "[]"),
+                                       (["--status", "missing", "--json"], 2, "null"),
+                                       (["--wait", "missing", "--timeout", "1"], 2, None),
+                                       (["--stop", "missing"], 2, None)):
+                with self.subTest(args=args):
+                    r = self._cli(*args)
+                    self.assertEqual(r.returncode, code, r.stderr)
+                    self.assertEqual(r.stderr, "")
+                    if output is not None:
+                        self.assertEqual(json.loads(r.stdout), json.loads(output))
+
+    def test_confirmation_timeout_values(self):
+        for value, seconds in ((None, 120), ("2m", 120), ("0", 120), ("-5", 120),
+                               ("nan", 120), ("inf", 120), ("", 120), ("bad\n\x1b", 120),
+                               ("10", 10), ("0.5", 0.5)):
+            with self.subTest(value=value), mock.patch.dict(os.environ):
+                if value is None:
+                    os.environ.pop("RUN_DETACHED_CONFIRM_S", None)
+                else:
+                    os.environ["RUN_DETACHED_CONFIRM_S"] = value
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(rd._confirm_s(), seconds)
+                if value is None or value in ("10", "0.5"):
+                    self.assertEqual(err.getvalue(), "")
+                else:
+                    self.assertEqual(len(err.getvalue().splitlines()), 1)
+                    self.assertIn(ascii(value), err.getvalue())
+                    self.assertIn("120", err.getvalue())
+
+    def test_invalid_confirmation_launch_runs_and_warns_only_on_stderr(self):
+        for i, value in enumerate(("2m", "0", "-5", "nan", "inf", "10")):
+            name = "confirm%d" % i
+            with self.subTest(value=value), mock.patch.dict(os.environ, RUN_DETACHED_CONFIRM_S=value):
+                r = self._cli("--launch", name, "--", PY, "-c", "print('done')")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                if value == "10":
+                    self.assertEqual(r.stderr, "")
+                else:
+                    self.assertEqual(len(r.stderr.splitlines()), 1)
+                    self.assertIn("RUN_DETACHED_CONFIRM_S", r.stderr)
+                    self.assertIn(ascii(value), r.stderr)
+                    self.assertIn("120", r.stderr)
+                self.assertNotIn("RUN_DETACHED_CONFIRM_S", r.stdout)
+                r = self._cli("--wait", name, "--timeout", "30")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(r.stderr, "")
+                log = (pathlib.Path(self.home) / name / "log.txt").read_text(encoding="utf-8")
+                self.assertIn("done", log)
+                self.assertNotIn("RUN_DETACHED_CONFIRM_S", log)
+
     def test_cli_json_status_finished_failed_and_unknown(self):
         finished_log = pathlib.Path(self.home) / "finished.log"
         finished_log.write_bytes(b"done\n")
