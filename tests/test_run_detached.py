@@ -434,6 +434,31 @@ class RunDetachedTest(unittest.TestCase):
         after = rd.status("stopme")
         self.assertEqual((after["state"], after["reason"]), ("failed", "stopped with --stop"))
 
+    def _record_watcher(self, name, **fields):
+        folder = pathlib.Path(self.home) / name
+        folder.mkdir()
+        st = {"name": name, "state": "running", "pid": os.getpid(), "rc": None, **fields}
+        (folder / "status.json").write_text(json.dumps(st), encoding="utf-8")
+
+    def test_status_reused_watcher_pid(self):
+        self._record_watcher("stale", born="0")
+        with mock.patch.object(rd, "born", return_value="1"):
+            st = rd.status("stale")
+            self.assertEqual((st["state"], rd.rc_of(st)), ("failed", rd.RC_FAILED))
+
+    def test_launch_reused_watcher_pid_without_prior_status(self):
+        self._record_watcher("restart", born="0")
+        with mock.patch.object(rd, "born", return_value="1"):
+            self.assertEqual(rd.launch("restart", [PY, "-c", "pass"], quiet=True), rd.RC_FINISHED)
+        self.assertEqual(rd.wait("restart", 30, quiet=True), rd.RC_FINISHED)
+
+    def test_unknown_watcher_identity_does_not_allow_duplicate_launch(self):
+        for name, fields in (("legacy", {}), ("unknown", {"born": "0"})):
+            self._record_watcher(name, **fields)
+            with mock.patch.object(rd, "born", return_value=None):
+                self.assertEqual(rd.status(name)["state"], "running")
+                self.assertEqual(rd.launch(name, [PY, "-c", "pass"], quiet=True), rd.RC_USAGE)
+
     def test_stop_never_kills_a_reused_pid(self):
         """The recorded pid now belongs to another process (here: this test)."""
         folder = pathlib.Path(self.home) / "reused"
