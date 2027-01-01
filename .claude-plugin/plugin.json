@@ -1,6 +1,6 @@
 {
   "name": "cc-run-detached",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "A skill that starts long commands detached from the session, under a name the next session can find, with a state, an exit code, a log, and limits on time and log size. Tested on Claude Code 2.1.354; needs Python 3.8+ on PATH.",
   "author": {
     "name": "Marcello Zamproni"

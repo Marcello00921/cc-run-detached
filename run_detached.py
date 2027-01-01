@@ -46,7 +46,7 @@ import subprocess
 import sys
 import time
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 
 if sys.stdout is not None:  # the detached watcher has no stdout
     try:

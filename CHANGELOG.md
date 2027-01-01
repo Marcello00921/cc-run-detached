@@ -2,6 +2,14 @@
 
 0.3.0: see the [release notes](https://github.com/Marcello00921/cc-run-detached/releases/tag/v0.3.0). Before that: the commit history.
 
+## 0.4.0
+
+Added:
+
+- `--json` for `--status` and `--list`, by @mrfentmen (#2). `--status NAME --json` prints one object and
+  `--list --json` an array, with the keys `name`, `state`, `rc`, `started`, `ended`, `reason`, `log` and
+  `log_bytes`. The command line and the log tail are left out. Exit codes are the same as without `--json`.
+
 ## 0.3.2
 
 Fixed:
