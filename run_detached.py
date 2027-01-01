@@ -186,6 +186,19 @@ def born(pid):
         return None
 
 
+def watcher_alive(st: dict) -> bool:
+    """The recorded watcher is still that process: a live pid whose creation time differs is a
+    reused pid, so the watcher is gone. No recorded token, or a creation time that cannot be
+    read, answers as alive() alone did."""
+    if not alive(st.get("pid")):
+        return False
+    token = st.get("born")
+    if not token:
+        return True
+    current = born(st.get("pid"))
+    return current is None or current == token
+
+
 def same_process(pid, token) -> bool:
     return bool(token) and born(pid) == token
 
@@ -471,7 +484,7 @@ def launch(name: str, cmd: list, cwd=None, quiet: bool = False, max_hours=None, 
         print(f"  '{name}' exists, but its status file could not be read now, so it may be running; "
               f"nothing launched ({e})")
         return RC_USAGE
-    if old.get("state") in ("launching", "running") and alive(old.get("pid")):
+    if old.get("state") in ("launching", "running") and watcher_alive(old):
         print(f"  '{name}' is already running (pid {old.get('pid')}); nothing launched")
         return RC_USAGE
     if old.get("state") != "finished" and same_process(old.get("child_pid"), old.get("child_born")):
@@ -531,7 +544,7 @@ def _status(name: str) -> dict:
     st = _read(folder / "status.json")
     if not st:
         return {}
-    if st.get("state") in ("running", "orphaned") and not alive(st.get("pid")):
+    if st.get("state") in ("running", "orphaned") and not watcher_alive(st):
         # Re-read: between the first read and the check the watcher may have written 'finished'.
         st = _read(folder / "status.json") or st
         if st.get("state") in ("running", "orphaned"):
