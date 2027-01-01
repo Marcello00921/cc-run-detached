@@ -667,7 +667,7 @@ def main(argv=None) -> int:
         base = base_dir()
         paths = sorted(base.glob("*/status.json")) if base.exists() else []
         if a.json:
-            print(json.dumps([_json_status(status(p.parent.name)) for p in paths], ensure_ascii=False))
+            print(json.dumps([_json_status(status(p.parent.name) or {"name": p.parent.name}) for p in paths], ensure_ascii=False))
         else:
             for p in paths:
                 st = status(p.parent.name)

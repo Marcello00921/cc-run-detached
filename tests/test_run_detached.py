@@ -320,6 +320,19 @@ class RunDetachedTest(unittest.TestCase):
         self.assertNotIn("token-", r.stdout)
         self.assertNotIn("command-", r.stdout)
 
+    def test_cli_json_list_preserves_name_for_empty_status(self):
+        folder = pathlib.Path(self.home) / "broken"
+        folder.mkdir()
+        (folder / "status.json").write_text("", encoding="utf-8")
+
+        r = self._cli("--list", "--json")
+
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout), [{
+            "name": "broken", "state": None, "rc": None, "started": None,
+            "ended": None, "reason": None, "log": None, "log_bytes": None,
+        }])
+
     def test_cli_json_rejects_launch_stop_and_wait(self):
         marker = pathlib.Path(self.home) / "should-not-start"
         self._job_file("victim", state="finished", rc=0)
