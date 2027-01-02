@@ -656,6 +656,26 @@ def _json_status(st: dict):
     }
 
 
+def _log_tail(path: pathlib.Path, count: int) -> list:
+    """Read backwards, capped at 256 KiB even for a single unterminated line."""
+    with path.open("rb") as log:
+        pos = log.seek(0, os.SEEK_END)
+        start = max(0, pos - 256 * 1024)
+        data = b""
+        lines = []
+        # The first line may be partial. Keep one extra unless we reach the start.
+        while pos > start and len(lines) <= count:
+            size = min(pos - start, max(8192, len(data)))
+            pos -= size
+            log.seek(pos)
+            data = log.read(size) + data
+            # Decode together so a UTF-8 character or CRLF can straddle two blocks.
+            lines = data.decode("utf-8", errors="replace").splitlines()
+    if pos and 0 < len(lines) <= count:
+        lines[0] = "..." + lines[0]
+    return lines[-count:]
+
+
 def show(st: dict, tail: int = 5) -> None:
     if not st:
         print("  unknown name")
@@ -664,8 +684,7 @@ def show(st: dict, tail: int = 5) -> None:
           f"start {st.get('started') or st.get('launched')} . end {st.get('ended') or '-'}"
           + (f" . {st['reason']}" if st.get("reason") else ""))
     try:
-        lines = pathlib.Path(st["log"]).read_text(encoding="utf-8", errors="replace").splitlines()
-        for ln in lines[-tail:]:
+        for ln in _log_tail(pathlib.Path(st["log"]), tail):
             print("    | " + ln[:200])
     except Exception:
         pass
