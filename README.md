@@ -140,6 +140,10 @@ python run_detached.py --stop build                         # kill the job and w
 python run_detached.py --launch e2e --cwd ./app -- pytest -x
 ```
 
+`--launch` returns 0 as soon as the watcher confirms the command started, even if the command
+immediately exits with an error. Use `--status` or `--wait` to check the result. If the command
+cannot start, `--launch` prints the reason and returns 3. You can retry with the same name.
+
 | exit code of `--status` / `--wait` | meaning |
 |---|---|
 | 0 | finished, command exit code 0 |

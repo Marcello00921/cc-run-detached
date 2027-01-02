@@ -253,6 +253,25 @@ class RunDetachedTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             rd.launch("../escape", [PY, "-c", "pass"], quiet=True)
 
+    def test_cli_launch_reports_start_failure_and_allows_retry(self):
+        r = self._cli("--launch", "typo", "--", "no-such-command-xyz", "CANARY-abc123")
+        output = r.stdout + r.stderr
+        self.assertEqual(r.returncode, rd.RC_FAILED, output)
+        self.assertIn(rd.status("typo")["reason"], output)
+        self.assertNotIn("launched", output)
+        self.assertNotIn("CANARY-abc123", output)
+
+        retry = self._cli("--launch", "typo", "--", PY, "-c", "pass")
+        self.assertEqual(retry.returncode, rd.RC_FINISHED, retry.stdout + retry.stderr)
+        self.assertEqual(rd.wait("typo", 30, quiet=True), rd.RC_FINISHED)
+
+    def test_cli_launch_succeeds_when_command_exits_nonzero_immediately(self):
+        r = self._cli("--launch", "quick", "--", PY, "-c", "raise SystemExit(7)")
+        self.assertEqual(r.returncode, rd.RC_FINISHED, r.stdout + r.stderr)
+        self.assertIn("launched", r.stdout)
+        self.assertEqual(rd.wait("quick", 30, quiet=True), rd.RC_FAILED)
+        self.assertEqual(rd.status("quick")["rc"], 7)
+
     def test_cli_status_and_list(self):
         r = subprocess.run([PY, SCRIPT, "--launch", "cli", "--", PY, "-c", "print('hi')"],
                            capture_output=True, text=True, timeout=60)

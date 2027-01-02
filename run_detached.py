@@ -546,6 +546,10 @@ def launch(name: str, cmd: list, cwd=None, quiet: bool = False, max_hours=None, 
         except StatusUnreadable:
             st = {}
         if st.get("pid"):
+            if st.get("state") == "failed" and not st.get("child_pid"):
+                if not quiet:
+                    print(f"  '{name}' {st['reason']}")
+                return RC_FAILED
             if not quiet:
                 print(f"  launched detached . '{name}' . watcher pid {st['pid']} . log {st['log']}")
                 print(f"  check: --status {name}   wait: --wait {name} --timeout SECONDS")
