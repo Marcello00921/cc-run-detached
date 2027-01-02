@@ -105,6 +105,47 @@ class RunDetachedTest(unittest.TestCase):
     def _cli(self, *args):
         return subprocess.run([PY, SCRIPT] + list(args), capture_output=True, text=True, timeout=60)
 
+    def _shown_tail(self, path):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rd.show({"name": "job", "state": "finished", "log": str(path)})
+        return out.getvalue().splitlines()[1:]  # omit the status header
+
+    def test_log_tail_matches_splitlines(self):
+        path = pathlib.Path(self.home) / "log.txt"
+        self.assertEqual(self._shown_tail(path), [])  # missing log
+        # The last 8 KiB start in the middle of the euro sign on the fifth line from the end.
+        boundary = b"old\n" + "€".encode() + b"\n2\n3\n4\n5".rjust(8192 - 2, b"x")
+        split_crlf = b"old\n1\r" + b"\n" + b"\n3\n4\n5".rjust(8192 - 1, b"x")
+        for data in (b"", b"one\ntwo\n", b"0\n1\n2\n3\n4\n5", b"0\n1\n\n3\n\n\n",
+                     b"0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n", b"0\r1\r2\r3\r4\r5\r",
+                     b"bad \xff\nlast", boundary, split_crlf):
+            with self.subTest(prefix=data[:12]):
+                path.write_bytes(data)
+                lines = data.decode("utf-8", errors="replace").splitlines()
+                self.assertEqual(self._shown_tail(path), ["    | " + line[:200] for line in lines[-5:]])
+
+    def test_log_tail_reads_only_a_bounded_suffix(self):
+        class CountedLog(io.BytesIO):
+            bytes_read = 0
+
+            def read(self, size=-1):
+                data = super().read(size)
+                self.bytes_read += len(data)
+                return data
+
+        for suffix, limit in ((b"\n1\n2\n3\n4\n5\n", 8192), (b"", 256 * 1024)):
+            with self.subTest(suffix=suffix):
+                log = CountedLog(b"x" * (2 * 1024 * 1024) + suffix)
+                with mock.patch.object(pathlib.Path, "open", return_value=log):
+                    tail = self._shown_tail("log.txt")
+                self.assertLessEqual(log.bytes_read, limit)
+                self.assertTrue(tail)
+                if suffix:
+                    self.assertEqual(tail, ["    | " + n for n in "12345"])
+                else:
+                    self.assertEqual(tail, ["    | ..." + "x" * 197])
+
     def test_a_read_refused_for_a_moment_is_not_an_unknown_name(self):
         self._job_file("busy", state="finished", rc=0)
         real, refused = pathlib.Path.read_text, []
